@@ -175,20 +175,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super
     end
 
-    # Projections of 128-token panels use matrix cores (int8 for Q4_K with
-    # one scale per super-block, else FP16). Gate and up run as two products
-    # whose rows are then combined.
-    def schedule_projection(kernel, groups, args)
-      first, second = @variants.key(kernel)
+    # The kernels that fuse a gate and up pair's SwiGLU and the statistics of
+    # its quantization.
+    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
+
+    # A projection's path in prompt schedules: :verify_f16, :verify
+    # (schedule_verify_projection), :partial, :tile (the generic tiles), or
+    # the matrix shader of 128-token panels. prepare_prompt_workspace reserves
+    # the buffers of the path that schedule_projection takes.
+    def projection_route(first, second, args)
       rows = args[9]
       q4 = TILES.fetch('Q4_K').first
       # The drafter's BF16 tensors, expanded to FP16 at load.
       if @batch.between?(2, 16) && first == 1 && second.zero? && (args[3] % 64).zero? && (rows % 16).zero? &&
          args[6].zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1'
-        params = args.dup
-        params[12] = @batch
-        @prompt_dispatches << [prompt_kernel('muse_verify_f16', [first, 0]), params.pack('L16'), rows/16, 1]
-        return
+        return :verify_f16
       end
       # muse_verify_rows reads every compact format (gate and up sharing
       # one); the int8 verification kernels need Q4_K with one scale per
@@ -197,27 +198,58 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if @batch.between?(2, 16) && first >= 32 && [0, first].include?(second) && (args[3] % 256).zero? &&
          (rows % 32).zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1' &&
          (shared || @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0')
-        return schedule_verify_projection(first, second, args)
+        return :verify
       end
-      if @batch < 8
-        # Verification widths under eight read each weight once for all rows.
-        params = args.dup
-        params[14] = @batch
-        @prompt_dispatches << [prompt_kernel('qwen4_verify_partial', [first, second]), params.pack('L16'), groups, 1]
-        return
-      end
+      # Verification widths under eight read each weight once for all rows.
+      return :partial if @batch < 8
       unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? &&
              BACKBONE_FORMATS.include?(first) && [0, first].include?(second)
-        return super
+        return :tile
       end
       # int8 matrix products of the 4-bit codes and per-token activations
       # when every super-block has one scale, else FP16 products of the
       # weights expanded with their block scales (CITRI_MUSE_BACKBONE=1
       # selects qwen4_backbone_wmma for comparison).
-      shader = if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
-               elsif shared && (args[3] % 256).zero? then 'muse_matrix_int8'
-               else 'muse_matrix_f16'
-               end
+      if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
+      elsif shared && (args[3] % 256).zero? then 'muse_matrix_int8'
+      else 'muse_matrix_f16'
+      end
+    end
+
+    # The op 26 after a gate and up pair (the statistics of its SwiGLU
+    # output's quantization) when the pair's matrix shader fuses them, else
+    # nil. Temporaries recur across layers: pair the projection with the op
+    # 26 that follows it.
+    def swiglu_stats_op(shader, args)
+      return unless SWIGLU_KERNELS.key?(shader) && ENV['CITRI_MUSE_SWIGLU'] != '0'
+      sequence = prompt_operations
+      at = sequence.index { |op| op[2].equal?(args) }
+      stats_op = at && sequence[at+1..].find { |k, _, a| k.is_a?(Integer) && k.zero? && a[1] == args[2] }
+      stats_op if stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
+    end
+
+    # Projections of 128-token panels use matrix cores (int8 for Q4_K with
+    # one scale per super-block, else FP16). Gate and up run as two products
+    # whose rows are then combined.
+    def schedule_projection(kernel, groups, args)
+      first, second = @variants.key(kernel)
+      rows = args[9]
+      route = projection_route(first, second, args)
+      case route
+      when :verify_f16
+        params = args.dup
+        params[12] = @batch
+        @prompt_dispatches << [prompt_kernel('muse_verify_f16', [first, 0]), params.pack('L16'), rows/16, 1]
+        return
+      when :verify then return schedule_verify_projection(first, second, args)
+      when :partial
+        params = args.dup
+        params[14] = @batch
+        @prompt_dispatches << [prompt_kernel('qwen4_verify_partial', [first, second]), params.pack('L16'), groups, 1]
+        return
+      when :tile then return super
+      end
+      shader = route
       matrix = prompt_kernel(shader, [first, 0])
       op_args = args
       if shader == 'muse_matrix_f16'
@@ -231,21 +263,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       # The FFN's gate and up products, SwiGLU and the statistics of its
       # quantization run as one kernel; the op 26 that follows is dropped.
-      # Temporaries recur across layers: pair the projection with the op 26
-      # that follows it.
-      sequence = prompt_operations
-      at = sequence.index { |op| op[2].equal?(op_args) }
-      stats_op = at && sequence[at+1..].find { |k, _, a| k.is_a?(Integer) && k.zero? && a[1] == args[2] }
-      stats_op = nil unless stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
       # Placement sees op 26's statistics live from op 26 on, so the kernel
       # writes them to a prompt-only buffer, which the op 30 after op 26
       # reads instead.
-      fused = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }[shader]
-      if fused && stats_op && ENV['CITRI_MUSE_SWIGLU'] != '0'
+      if (stats_op = swiglu_stats_op(shader, op_args))
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(fused, [first, 0]), params.pack('L16'), rows/64, @batch/128]
+        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/64, @batch/128]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
@@ -371,7 +396,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       @gate_up_rows = {}
       @swiglu_stats = {}
-      @verify_stats = {}
       @verify_peaks = {}
       @prompt_partials = {}
       @dispatches.each do |kernel, _, args|
@@ -387,12 +411,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
             buffer
           end
         elsif kernel >= KERNELS.size && !args[5].zero?
+          # Only the buffers of the pair's path (projection_route).
           rows = args[9]
-          @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
-          @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
-          @verify_stats[rows] ||= reserve(rows/4*@batch).tap { |b| @strides[b] = rows/4 }
-          # Zero at setup; muse_verify_int8 clears them after each use.
-          @verify_peaks[rows] ||= reserve(64*@batch).tap { |b| @strides[b] = 64; @zero << [b, 64*@batch] }
+          route = projection_route(*@variants.key(kernel), args)
+          if route == :verify
+            # Zero at setup; muse_verify_int8 clears them after each use.
+            @verify_peaks[rows] ||= reserve(64*@batch).tap { |b| @strides[b] = 64; @zero << [b, 64*@batch] }
+          elsif route.is_a?(String) && swiglu_stats_op(route, args)
+            @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
+          elsif route.is_a?(String)
+            @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
+          end
         end
       end
     end
