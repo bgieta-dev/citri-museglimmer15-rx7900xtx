@@ -2,14 +2,22 @@ require_relative 'base'
 require_relative 'core'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
-  # Models named by -m, fetched from Meta's repository on the Hugging Face
-  # Hub into its cache, with the drafter and the vision projector it ships.
+  # Models named by -m, fetched from the Hugging Face Hub into its cache,
+  # with the drafter and the vision projector their repository ships.
   module Models
-    REPO = 'meta-models/Muse-Glimmer-1.5-30B-GGUF'
+    META = 'meta-models/Muse-Glimmer-1.5-30B-GGUF'
+    UNSLOTH = 'unsloth/Muse-Glimmer-1.5-30B-GGUF'
+    # unsloth ships one drafter and projector for all its quantizations; its
+    # Q6_K_XL, Q8_0 and BF16 files exceed the card's memory and NVFP4 is not
+    # read.
+    UNSLOTH_QUANTS = %w[IQ2_XXS IQ2_XS IQ2_M IQ3_XXS IQ3_M IQ4_XS Q2_K_XL Q3_K_XL Q4_K_XL Q5_K_M Q5_K_L Q5_K_XL]
     PRESETS = {
-      'meta:int4' => {model: 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', draft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
-                      mmproj: 'mmproj-Muse-Glimmer-1.5-30B-INT4.gguf'}
-    }.freeze
+      'meta:int4' => {repo: META, model: 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
+                      draft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', mmproj: 'mmproj-Muse-Glimmer-1.5-30B-INT4.gguf'}
+    }.merge(UNSLOTH_QUANTS.to_h do |quant|
+      ["unsloth:UD-#{quant}", {repo: UNSLOTH, model: "Muse-Glimmer-1.5-30B-UD-#{quant}.gguf",
+                               draft: 'dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf', mmproj: 'mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf'}]
+    end).freeze
     DEFAULT = 'meta:int4'
 
     module_function
@@ -25,9 +33,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise ArgumentError, '--enable-vision needs a preset model; give --mmproj FILE' if vision == true && !mmproj
         return [model, draft.is_a?(String) ? draft : nil, vision == false ? nil : mmproj]
       end
-      target = Citri::HFCache.fetch(REPO, preset[:model])
-      draft = Citri::HFCache.fetch(REPO, preset[:draft]) unless draft == false || draft.is_a?(String)
-      mmproj ||= Citri::HFCache.fetch(REPO, preset[:mmproj]) unless vision == false
+      target = Citri::HFCache.fetch(preset[:repo], preset[:model])
+      draft = Citri::HFCache.fetch(preset[:repo], preset[:draft]) unless draft == false || draft.is_a?(String)
+      mmproj ||= Citri::HFCache.fetch(preset[:repo], preset[:mmproj]) unless vision == false
       [target, draft || nil, vision == false ? nil : mmproj]
     end
   end
