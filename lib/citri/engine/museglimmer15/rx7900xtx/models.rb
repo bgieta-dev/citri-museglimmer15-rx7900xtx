@@ -7,10 +7,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   module Models
     META = 'meta-models/Muse-Glimmer-1.5-30B-GGUF'
     UNSLOTH = 'unsloth/Muse-Glimmer-1.5-30B-GGUF'
-    # unsloth ships one drafter and projector for all its quantizations; its
-    # Q6_K_XL, Q8_0 and BF16 files exceed the card's memory and NVFP4 is not
-    # read.
-    UNSLOTH_QUANTS = %w[IQ2_XXS IQ2_XS IQ2_M IQ3_XXS IQ3_M IQ4_XS Q2_K_XL Q3_K_XL Q4_K_XL Q5_K_M Q5_K_L Q5_K_XL]
+    # unsloth ships one drafter and projector for all its quantizations. Its
+    # Q5 files leave no room for the drafter at a 64K context, larger ones
+    # exceed the card's memory, and NVFP4 is not read.
+    UNSLOTH_QUANTS = %w[IQ2_XXS IQ2_XS IQ2_M IQ3_XXS IQ3_M IQ4_XS Q2_K_XL Q3_K_XL Q4_K_XL]
     PRESETS = {
       'meta:int4' => {repo: META, model: 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',
                       draft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', mmproj: 'mmproj-Muse-Glimmer-1.5-30B-INT4.gguf'}
