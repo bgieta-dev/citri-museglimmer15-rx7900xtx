@@ -30,7 +30,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
       '--cache-sessions N' => 'Cached sessions including the active one (default 4)',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
-      '--cache-size MIB' => 'Prompt cache budget in MiB (default 1024)'
+      '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)'
     }
   end
 
@@ -40,7 +40,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # numbers and symbols.
   def initialize(model: Models::DEFAULT, context_size: 262_144, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
-                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 1024)
+                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096)
     @context_size = integer('context-size', context_size)
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
