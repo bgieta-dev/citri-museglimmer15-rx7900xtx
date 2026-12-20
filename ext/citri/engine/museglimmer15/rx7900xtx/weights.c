@@ -86,6 +86,27 @@ static VALUE gather(VALUE self, VALUE mapping, VALUE format, VALUE cols, VALUE r
                                  repeat, citri_buffer_output(dest, bytes), NUM2INT(prefetch)));
 }
 
+// Whether every Q4_K super-block of `count` uses one scale and one minimum
+// for all eight of its sub-blocks, as Muse Glimmer's INT4 checkpoints do.
+static VALUE q4k_uniform(VALUE self, VALUE data, VALUE count) {
+    size_t n = NUM2SIZET(count);
+    // A block is the FP16 scale and minimum factors, twelve bytes of packed
+    // 6-bit sub-block scales and minima, then 128 bytes of codes.
+    const uint8_t *blocks = citri_buffer_input(data, product(n, 144));
+    int mixed = 0;
+    #pragma omp parallel for reduction(|:mixed) schedule(static)
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *q = blocks + 144 * i + 4;
+        int sc = q[0] & 63, m = q[4] & 63;
+        for (int j = 1; j < 4; j++) mixed |= (q[j] & 63) != sc || (q[j + 4] & 63) != m;
+        for (int j = 4; j < 8; j++) {
+            mixed |= ((q[j + 4] & 15) | ((q[j - 4] >> 6) << 4)) != sc;
+            mixed |= ((q[j + 4] >> 4) | ((q[j] >> 6) << 4)) != m;
+        }
+    }
+    return mixed ? Qfalse : Qtrue;
+}
+
 static VALUE ple_rows(VALUE self, VALUE ids, VALUE count, VALUE history, VALUE depth,
                       VALUE multipliers, VALUE offsets, VALUE sizes, VALUE per_gram,
                       VALUE eos, VALUE rows) {
@@ -111,4 +132,5 @@ void citri_init_weights(VALUE citri) {
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
     rb_define_singleton_method(mod, "gather_rows", gather, 9);
     rb_define_singleton_method(mod, "ple_rows", ple_rows, 10);
+    rb_define_singleton_method(mod, "q4k_uniform", q4k_uniform, 2);
 }

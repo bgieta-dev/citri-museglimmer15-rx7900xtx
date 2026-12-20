@@ -5,9 +5,15 @@ require_relative 'sampling'
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Single-sequence Muse Glimmer text decode: a dense trunk whose layers repeat
   # three sliding-window layers with rotary positions and one full-attention
-  # layer without them. Every Q4_K matrix uses the compact tile layout.
+  # layer without them. Quantized matrices use the compact tile layout,
+  # except the formats that read GGUF blocks directly (a nil layout).
   class MuseGlimmer < Graph
-    TILES = %w[Q4_K Q5_K Q6_K Q8_0].to_h { |type| [type, [32 + GGUF::TYPES.index(type), :compact]] }.freeze
+    TILES = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0 Q4_K IQ1_S IQ1_M Q3_K Q2_K Q5_K Q6_K].to_h do |type|
+      layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
+      [type, [32 + GGUF::TYPES.index(type), layout]]
+    end.freeze
+    # Formats whose blocks qwen4_backbone_wmma scales (prompt batches).
+    BACKBONE_FORMATS = %w[Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }.freeze
     # llama.cpp normalizes the attention and FFN outputs with this epsilon.
     POST_NORM_EPS = 1e-8
     LAYERS_PER_GROUP = 4
@@ -105,7 +111,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def meta(key) = @model.metadata.fetch("muse-glimmer.#{key}")
+    # llama.cpp's defaults for keys some converters leave out: rotary width
+    # the key width, sliding-window layers the full layers' rotary base.
+    META_DEFAULTS = { 'rope.dimension_count' => 'attention.key_length', 'rope.freq_base_swa' => 'rope.freq_base' }.freeze
+    def meta(key)
+      @model.metadata.fetch("muse-glimmer.#{key}") do
+        raise KeyError, "key not found: \"muse-glimmer.#{key}\"" unless META_DEFAULTS.key?(key)
+        meta(META_DEFAULTS[key])
+      end
+    end
     def input_width = @emb
     def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY]] : []
 
@@ -160,8 +174,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super
     end
 
-    # Compact Q4_K projections of 128-token panels use matrix cores. Gate and
-    # up run as two products whose rows are then combined.
+    # Projections of 128-token panels use matrix cores (int8 for Q4_K with
+    # one scale per super-block, else FP16). Gate and up run as two products
+    # whose rows are then combined.
     def schedule_projection(kernel, groups, args)
       first, second = @variants.key(kernel)
       rows = args[9]
@@ -174,8 +189,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @prompt_dispatches << [prompt_kernel('muse_verify_f16', [first, 0]), params.pack('L16'), rows/16, 1]
         return
       end
-      if @batch.between?(2, 16) && first == q4 && [0, q4].include?(second) && (args[3] % 256).zero? &&
-         (rows % 32).zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1'
+      # muse_verify_rows reads every compact format (gate and up sharing
+      # one); the int8 verification kernels need Q4_K with one scale per
+      # super-block.
+      shared = first == q4 && shared_scales?(args[4]) && (second.zero? || shared_scales?(args[5]))
+      if @batch.between?(2, 16) && first >= 32 && [0, first].include?(second) && (args[3] % 256).zero? &&
+         (rows % 32).zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1' &&
+         (shared || @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0')
         return schedule_verify_projection(first, second, args)
       end
       if @batch < 8
@@ -186,12 +206,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         return
       end
       unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? &&
-             first == TILES.fetch('Q4_K').first && [0, first].include?(second)
+             BACKBONE_FORMATS.include?(first) && [0, first].include?(second)
         return super
       end
       # int8 matrix products of the 4-bit codes and per-token activations
-      # (CITRI_MUSE_BACKBONE=1 selects the FP16 kernel for comparison).
-      shader = ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 256).nonzero? ? 'qwen4_backbone_wmma' : 'muse_matrix_int8'
+      # when every super-block has one scale (CITRI_MUSE_BACKBONE=1 selects
+      # the FP16 kernel for comparison).
+      shader = ENV['CITRI_MUSE_BACKBONE'] || !shared || (args[3] % 256).nonzero? ? 'qwen4_backbone_wmma' : 'muse_matrix_int8'
       matrix = prompt_kernel(shader, [first, 0])
       if second.zero?
         @prompt_dispatches << [matrix, args.pack('L16'), rows/128, @batch/128]
@@ -393,6 +414,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         prompt_op(0, heads, collect, first, count)
       end
     end
+
+    # Whether the Q4_K weights at a tensor offset share one scale and one
+    # minimum across each super-block's eight sub-blocks (Muse Glimmer's
+    # INT4 checkpoints), checked once per file and tensor.
+    SHARED_SCALES = {}
+    def shared_scales?(offset)
+      t = weight_tensor(offset)
+      return false unless t&.type == 'Q4_K'
+      path = weight_source(offset)
+      SHARED_SCALES.fetch([path, t.name]) { SHARED_SCALES[[path, t.name]] = Weights.shared_q4k_scales?(path, t) }
+    end
+
+    def weight_tensor(offset) = @weights.each_value.find { |o, _| o == offset }&.[](1)
+    def weight_source(_offset) = @model.path
 
     def weight_row_bytes(t, expand)
       raise "unsupported weight format #{t.type} in #{t.name}" if expand

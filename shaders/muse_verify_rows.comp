@@ -21,6 +21,10 @@ spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4464],
 // chunk's arithmetic. Loads complete in order, so waiting for a chunk's
 // words does not wait for the next chunk's.
 //
+// Other compact formats (the specialization constant; gate and up share
+// it) decode each block with load_quant_block, in the same lane order, so
+// that results remain decode's; they load each chunk when they use it.
+//
 // SWIGLU (weights a and b, the gate and up rows): the output is
 // silu(gate)*up, and each wave raises token t's absolute maximum in slot
 // g%64 of its 64 (float bits at p.stats+64t+slot) with an atomic maximum,
@@ -38,6 +42,7 @@ spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4464],
 layout(local_size_x=32*WAVES) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens; } p;
+layout(constant_id=0) const uint format=44;
 #include "tile_dot.glsl"
 #ifdef SWIGLU
 #define MATS 2
@@ -53,6 +58,45 @@ void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex;
     uint row0=(gl_WorkGroupID.x*WAVES+wave)*ROWS;
     uint blocks=p.cols/32, chunks=(blocks+31)/32;
+    vec2 sum[ROWS][TOKENS];
+    [[unroll]] for(uint r=0;r<ROWS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) sum[r][t]=vec2(0);
+    const uint PAIRS=(TOKENS*32+32*WAVES-1)/(32*WAVES);
+    const uint fmt=(format&255)-32;
+    if(fmt!=G_Q4) {
+        for(uint k=0;k<chunks;k++) {
+            barrier();
+            [[unroll]] for(uint u=0;u<PAIRS;u++) {
+                uint pair=tid+32*WAVES*u;
+                if(PAIRS*32*WAVES==TOKENS*32 || pair<TOKENS*32) {
+                    uint at=p.qx+((pair/32)*blocks+min(32*k+pair%32,blocks-1))*10;
+                    [[unroll]] for(uint j=0;j<10;j++) staged_x[pair*10+j]=w[at+j];
+                }
+            }
+            barrier();
+            uint i=32*k+lane;
+            if(i>=blocks) continue;
+            QuantBlock block[MATS][ROWS];
+            [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint r=0;r<ROWS;r++)
+                load_quant_block(m==0 ? p.a : p.b,fmt,min(row0+r,p.rows-1)*blocks+i,block[m][r]);
+            [[unroll]] for(uint t=0;t<TOKENS;t++) {
+                uint q=(t*32+lane)*10;
+                float scale=uintBitsToFloat(staged_x[q]);
+                int x[8];
+                [[unroll]] for(uint j=0;j<8;j++) x[j]=int(staged_x[q+1+j]);
+                int xsum=int(staged_x[q+9]);
+                [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint r=0;r<ROWS;r++) {
+                    // quant_dot's sums and finish.
+                    ivec2 sums=ivec2(0), xsums=ivec2(0);
+                    [[unroll]] for(uint h=0;h<2;h++) [[unroll]] for(uint j=0;j<4;j++) {
+                        sums[h]+=dotPacked4x8EXT(int(block[m][r].codes[4*h+j]),x[4*h+j]);
+                        if(fmt==G_Q2) xsums[h]+=dotPacked4x8EXT(0x01010101,x[4*h+j]);
+                    }
+                    float v=finish_quant_dot(block[m][r],fmt,scale,sums,xsums,(fmt==G_Q4 || fmt==G_Q5) ? xsum : 0);
+                    if(m==0) sum[r][t].x+=v; else sum[r][t].y+=v;
+                }
+            }
+        }
+    } else {
     // Q4_K rows are whole super-blocks (eight blocks), so block i's place in
     // its super-block is lane%8 in every chunk and row: its scale and
     // minimum bytes are at the same offsets throughout.
@@ -66,12 +110,9 @@ void main() {
         codes_at[m][r]=tile+idx%32;
         meta_at[m][r]=tile+128+4*((idx%32)/8);
     }
-    vec2 sum[ROWS][TOKENS];
-    [[unroll]] for(uint r=0;r<ROWS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) sum[r][t]=vec2(0);
 
     // Pair k of thread tid stages token (tid+32*WAVES*k)/32's block of the
     // chunk, ten consecutive words (clamped at the last block).
-    const uint PAIRS=(TOKENS*32+32*WAVES-1)/(32*WAVES);
     uint xr[PAIRS][10];
     uint codes_raw[MATS][ROWS][4], meta_raw[MATS][ROWS][4];
     #define FETCH(K) { \
@@ -123,6 +164,7 @@ void main() {
                 if(m==0) sum[r][t].x+=v; else sum[r][t].y+=v;
             }
         }
+    }
     }
 #ifndef SWIGLU
     if(p.stats!=0 && gl_WorkGroupID.x==0 && wave==0) for(uint i=lane;i<64*p.tokens;i+=32) w[p.stats+i]=0;

@@ -20,6 +20,20 @@ layout(constant_id=0) const uint format=44;
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared uint a_tile[TILE*36], b_tile[TILE*36];
 #include "qwen4_matrix_half.glsl"
+#ifdef COMPACT_BACKBONE
+// Four weights of a block as binary16, with each format's block factors
+// (as qwen4_routed_wmma).
+uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
+    if(fmt==G_IQ3S || fmt==G_IQ3XXS) {
+        float scale=block.d*block.factors.x*(fmt==G_IQ3S ? 1.0 : 0.5);
+        return scaled_bytes(block.codes[j],true,scale,0);
+    }
+    if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S)
+        return scaled_bytes(block.codes[j],true,block.d*0.25*block.factors[j/4],0);
+    if(fmt==G_Q4 || fmt==G_Q5) return scaled_bytes(block.codes[j],false,block.factors.x,block.factors.y);
+    return scaled_bytes(block.codes[j],true,fmt==G_Q6 ? block.factors[j/4] : block.d,0);
+}
+#endif
 void main() {
     uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
@@ -32,7 +46,6 @@ void main() {
         uint wr=row+r;
 #ifdef COMPACT_BACKBONE
         uint fmt=(format&255)-32;
-        bool asymmetric=fmt==G_Q4 || fmt==G_Q5;
         QuantBlock quant;
         load_quant_block(p.a,fmt,wr*blocks+kb,quant);
 #else
@@ -43,8 +56,7 @@ void main() {
         float xs=uintBitsToFloat(w[q]);
         [[unroll]] for(uint j=0;j<8;j++) {
 #ifdef COMPACT_BACKBONE
-            float ws=asymmetric ? quant.factors.x : fmt==G_Q6 ? quant.factors[j/4] : quant.d;
-            uvec2 b=scaled_bytes(quant.codes[j],!asymmetric,ws,asymmetric ? quant.factors.y : 0.0);
+            uvec2 b=weight_pair(quant,fmt,j);
 #else
             uvec2 b=scaled_bytes(private_words[tile+wl+32*j],true,ws,0);
 #endif

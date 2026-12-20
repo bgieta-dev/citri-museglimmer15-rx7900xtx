@@ -115,6 +115,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @head ||= [reserve((Weights.row_size(@target.tensors.fetch(name))*@vocab+3)/4), @target.tensors.fetch(name), false]
     end
 
+    def weight_tensor(offset) = @head&.first == offset ? @head[1] : super
+    def weight_source(offset) = @head&.first == offset ? @target.path : super
+
     def upload_extra_parameters(arena)
       super
       rows = Weights::MappedRows.new(@target.path, @target.tensors.fetch('token_embd.weight'))

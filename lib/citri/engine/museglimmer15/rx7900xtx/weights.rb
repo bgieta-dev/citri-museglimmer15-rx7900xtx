@@ -45,6 +45,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
+    def self.shared_q4k_scales?(path, tensor)
+      size = File.size(path)
+      mapping = File.open(path, 'rb') { |io| map_weights(io.fileno, size) }
+      begin
+        q4k_uniform(mapping + tensor.offset, tensor.dims.reduce(1, :*) / 256)
+      ensure
+        unmap_weights(mapping)
+      end
+    end
+
     def self.decoder(tensor)
       type = GGUF::TYPES.index(tensor.type)
       ->(input, output, count) { dequantize(type, input, output, count) }
