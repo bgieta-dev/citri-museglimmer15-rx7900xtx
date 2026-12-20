@@ -45,6 +45,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
+    # Loads a tensor as BF16 rows, converting other types (unsloth's Q8_0
+    # drafter quantizes the selector tables that Meta's keeps in BF16).
+    def self.load_bf16(io, tensor, dest)
+      return load(io, tensor, dest, false) if tensor.type == 'BF16'
+      io.seek(tensor.offset)
+      cols = tensor.dims.first
+      rows = tensor.dims.drop(1).reduce(1, :*)
+      chunk = [1, 524288 / cols].max
+      convert = decoder(tensor)
+      floats = "\0" * (chunk * cols * 4)
+      buffer = String.new(encoding: Encoding::BINARY)
+      (0...rows).step(chunk) do |start|
+        count = [chunk, rows - start].min
+        convert.call(read_exact(io, count * row_size(tensor), buffer), floats, count * cols)
+        ggml_fp32_to_bf16_row(floats, dest + start * cols * 2, count * cols)
+      end
+    end
+
     def self.shared_q4k_scales?(path, tensor)
       size = File.size(path)
       mapping = File.open(path, 'rb') { |io| map_weights(io.fileno, size) }

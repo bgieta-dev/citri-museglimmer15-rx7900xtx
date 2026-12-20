@@ -44,6 +44,13 @@ static VALUE fp16_row(VALUE self, VALUE src, VALUE dest, VALUE count) {
     return Qnil;
 }
 
+static VALUE bf16_row(VALUE self, VALUE src, VALUE dest, VALUE count) {
+    unsigned n = NUM2UINT(count);
+    ggml_fp32_to_bf16_row(citri_buffer_input(src, sizeof(float) * n),
+                          citri_buffer_output(dest, sizeof(ggml_bf16_t) * n), n);
+    return Qnil;
+}
+
 static VALUE bf16_planes(VALUE self, VALUE src, VALUE dest, VALUE count) {
     unsigned n = NUM2UINT(count);
     if (n % 1024) rb_raise(rb_eArgError, "incomplete BF16 tile");
@@ -126,6 +133,7 @@ void citri_init_weights(VALUE citri) {
     rb_define_singleton_method(mod, "ggml_row_size", row_size, 2);
     rb_define_singleton_method(mod, "dequantize", dequantize, 4);
     rb_define_singleton_method(mod, "ggml_fp32_to_fp16_row", fp16_row, 3);
+    rb_define_singleton_method(mod, "ggml_fp32_to_bf16_row", bf16_row, 3);
     rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
     rb_define_singleton_method(mod, "map_weights", map, 2);

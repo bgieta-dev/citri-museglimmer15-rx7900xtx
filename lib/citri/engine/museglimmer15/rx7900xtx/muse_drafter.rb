@@ -133,7 +133,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
       File.open(@model.path, 'rb') do |io|
         [[@predecessor, 'selector_predecessor.weight'], [@successor, 'selector_successor.weight']].each do |at, name|
-          Weights.load(io, @model.tensors.fetch(name), arena+at*4, false)
+          Weights.load_bf16(io, @model.tensors.fetch(name), arena+at*4)
         end
       end
     end
