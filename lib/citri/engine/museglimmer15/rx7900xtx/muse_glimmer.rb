@@ -77,11 +77,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
       @peak_of = {}
+      @expanded_for = @expanded_until = nil
       @unjoined_ops = @dispatches.select { |kernel, _, _, unjoined| kernel == 0 && unjoined }.to_h { |_, _, a| [a.object_id, true] }
       super
       specialize_prompt_ops
@@ -151,7 +152,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -210,12 +211,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         return super
       end
       # int8 matrix products of the 4-bit codes and per-token activations
-      # when every super-block has one scale (CITRI_MUSE_BACKBONE=1 selects
-      # the FP16 kernel for comparison).
-      shader = ENV['CITRI_MUSE_BACKBONE'] || !shared || (args[3] % 256).nonzero? ? 'qwen4_backbone_wmma' : 'muse_matrix_int8'
+      # when every super-block has one scale, else FP16 products of the
+      # weights expanded with their block scales (CITRI_MUSE_BACKBONE=1
+      # selects qwen4_backbone_wmma for comparison).
+      shader = if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
+               elsif shared && (args[3] % 256).zero? then 'muse_matrix_int8'
+               else 'muse_matrix_f16'
+               end
       matrix = prompt_kernel(shader, [first, 0])
+      op_args = args
+      if shader == 'muse_matrix_f16'
+        args = args.dup
+        args[0] = expanded_codes(args[1], args[3])
+      end
       if second.zero?
         @prompt_dispatches << [matrix, args.pack('L16'), rows/128, @batch/128]
+        @expanded_until = @prompt_dispatches.size
         return
       end
       # The FFN's gate and up products, SwiGLU and the statistics of its
@@ -223,17 +234,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # Temporaries recur across layers: pair the projection with the op 26
       # that follows it.
       sequence = prompt_operations
-      at = sequence.index { |op| op[2].equal?(args) }
+      at = sequence.index { |op| op[2].equal?(op_args) }
       stats_op = at && sequence[at+1..].find { |k, _, a| k.is_a?(Integer) && k.zero? && a[1] == args[2] }
       stats_op = nil unless stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
       # Placement sees op 26's statistics live from op 26 on, so the kernel
       # writes them to a prompt-only buffer, which the op 30 after op 26
       # reads instead.
-      if shader == 'muse_matrix_int8' && stats_op && ENV['CITRI_MUSE_SWIGLU'] != '0'
+      fused = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }[shader]
+      if fused && stats_op && ENV['CITRI_MUSE_SWIGLU'] != '0'
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel('muse_matrix_swiglu', [first, 0]), params.pack('L16'), rows/64, @batch/128]
+        @prompt_dispatches << [prompt_kernel(fused, [first, 0]), params.pack('L16'), rows/64, @batch/128]
+        @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
       end
@@ -243,7 +256,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         params[2], params[4], params[5] = out, weight, 0
         @prompt_dispatches << [matrix, params.pack('L16'), rows/128, @batch/128]
       end
+      @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
+    end
+
+    # muse_matrix_f16's activations: the codes of the Q8 blocks at qx as
+    # binary16 in one buffer, which projections right after the expansion
+    # that read the same blocks share (each dispatch has a barrier after it
+    # unless the next one reads none of its output).
+    def expanded_codes(qx, cols)
+      return @expanded if @expanded_for == qx && @expanded_until == @prompt_dispatches.size
+      @prompt_dispatches << [prompt_kernel('muse_expand_codes'), ([qx, @expanded, cols/32] + [0]*13).pack('L16'), (cols/32+63)/64, @batch]
+      @expanded_for = qx
+      @expanded
     end
 
     # Verification widths and the drafter's block: muse_verify_int8 reads
@@ -339,6 +364,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The prompt parameters follow the arena's last reservation, so reserve
     # the prompt-only buffers before scheduling.
     def prepare_prompt_workspace
+      # muse_matrix_f16's activations (reserved before the prompt parameters,
+      # which follow the arena's words).
+      if (@batch % 128).zero? && @weights.each_value.any? { |o, t, _| t.dims.size == 2 && BACKBONE_FORMATS.include?(TILES[t.type]&.first) && !shared_scales?(o) }
+        @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
+      end
       @gate_up_rows = {}
       @swiglu_stats = {}
       @verify_stats = {}

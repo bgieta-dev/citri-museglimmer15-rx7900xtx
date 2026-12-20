@@ -16,7 +16,7 @@ build/iq-tables.bin: build/iq-tables
 
 # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
 SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
-    muse_matrix_int8 muse_matrix_swiglu muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
+    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_selector muse_verify_f16 muse_verify_int8 \
     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
     muse_verify_swiglu prepare prepare_prompt prompt_attention qwen4_backbone_wmma qwen4_verify_partial \
@@ -40,6 +40,15 @@ build/muse_attention_prompt.spv: shaders/muse_attention.comp shaders/token_dispa
 
 build/muse_features.spv: shaders/muse_features.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/muse_expand_codes.spv: shaders/muse_expand_codes.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/muse_matrix_f16.spv: shaders/muse_matrix_f16.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/muse_matrix_f16_swiglu.spv: shaders/muse_matrix_f16.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
 
 build/muse_matrix_int8.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

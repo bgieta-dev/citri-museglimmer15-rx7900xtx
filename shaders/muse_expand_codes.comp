@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// The int8 codes of a prompt batch's Q8 activation blocks as binary16, for
+// muse_matrix_f16, which then stages them without converting: invocation
+// (b, t) expands token t's block b (ten words at p.qx+10(t*blocks+b):
+// scale, eight code words, sum) into sixteen words at p.out+16(t*blocks+b),
+// each code word's bytes 0 and 2, then 1 and 3 (the order of
+// muse_matrix_f16's expand_bytes). Scales stay in the Q8 blocks.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint qx,out_,blocks; } p;
+
+uvec2 expand_codes(uint v) {
+    v^=0x80808080u;
+    uint even=(v&0x00ff00ffu)|0x64006400u, odd=((v>>8)&0x00ff00ffu)|0x64006400u;
+    return uvec2(packFloat2x16(unpackFloat2x16(even)-f16vec2(1152.0)),packFloat2x16(unpackFloat2x16(odd)-f16vec2(1152.0)));
+}
+
+void main() {
+    if(gl_GlobalInvocationID.x>=p.blocks) return;
+    uint i=gl_GlobalInvocationID.y*p.blocks+gl_GlobalInvocationID.x;
+    uint src=p.qx+10*i+1, dst=p.out_+16*i;
+    [[unroll]] for(uint j=0;j<8;j++) {
+        uvec2 h=expand_codes(w[src+j]);
+        w[dst+2*j]=h.x;
+        w[dst+2*j+1]=h.y;
+    }
+}

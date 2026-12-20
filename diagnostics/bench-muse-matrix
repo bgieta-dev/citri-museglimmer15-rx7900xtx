@@ -4,10 +4,10 @@
 # int8 activations with one scale per token in Q8 blocks. Prints the median
 # time per dispatch of 21 runs (20 dispatches each) after five warm-ups and
 # the int8 operation rate (two per weight per token).
-# LAYERS=N rotates over the tensor of layers 0..N-1, so that the weights do
+# LAYERS=N rotates over the tensor of N layers from TENSOR's, so that the weights do
 # not stay in the 96 MB Infinity Cache. VERIFY=1 times muse_verify_int8's
 # grid for TOKENS rows (default 16); TILE=1 times tile_prompt for them
-# (8 rows per workgroup row).
+# (8 rows per workgroup row). TOKEN_TILE=N: tokens per workgroup (default 128).
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/gguf'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/weights'
@@ -26,7 +26,8 @@ grid_rows = ENV['GRID_ROWS'] && Integer(ENV['GRID_ROWS'])
 tile = ENV['TILE'] == '1'
 batch = verify || tile ? Integer(ENV.fetch('TOKENS', 16)) : 512
 layers = Integer(ENV.fetch('LAYERS', 1))
-tensors = (0...layers).map { |l| model.tensors.fetch(tensor.name.sub(/\Ablk\.\d+\./, "blk.#{l}.")) }
+first = tensor.name[/\Ablk\.(\d+)\./, 1].to_i
+tensors = (first...first+layers).map { |l| model.tensors.fetch(tensor.name.sub(/\Ablk\.\d+\./, "blk.#{l}.")) }
 tensors += tensors.map { |t| model.tensors.fetch(t.name.sub('ffn_gate', 'ffn_up')) } if swiglu
 blocks = cols/32
 tables = File.binread(File.expand_path('../build/iq-tables.bin', __dir__))
@@ -67,7 +68,7 @@ vk.open(words*4, shader) do |ctx, arena|
         vk.record_grid(ctx, 1, params, grid_rows ? rows/grid_rows : rows/8, 1, 1)
       else
         params = [0, layout[:qx], layout[:out], cols, weights, 0, 0, 0, layout[:tables], rows, 0, 0, batch].fill(0, 13...16).pack('L16')
-        verify ? vk.record_grid(ctx, 1, params, grid_rows ? rows/grid_rows : rows/16, 1, 1) : vk.record_grid(ctx, 1, params, rows/128, batch/128, 1)
+        verify ? vk.record_grid(ctx, 1, params, grid_rows ? rows/grid_rows : rows/16, 1, 1) : vk.record_grid(ctx, 1, params, rows/128, batch/Integer(ENV.fetch('TOKEN_TILE', 128)), 1)
       end
     end
   end
