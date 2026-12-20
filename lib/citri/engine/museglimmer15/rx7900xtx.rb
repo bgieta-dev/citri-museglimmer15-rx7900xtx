@@ -81,6 +81,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token)
+    @cache.allocate(@defaults)
   end
 
   def close

@@ -17,6 +17,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @draft_model = GGUF.new(draft) if draft
     end
 
+    # Allocates the device state of requests with these sampling settings,
+    # so that a context the card cannot hold fails before the first request.
+    def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
+
     private
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
