@@ -161,6 +161,21 @@ void rope_norm() {
     float ss=0;
     for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
+    if(p.j==0) {
+        for(uint b=lane*2;b<dim;b+=128) {
+            float x0=readf(base+b)*readf(p.b+b)*inv;
+            float x1=b+1<dim ? readf(base+b+1)*readf(p.b+b+1)*inv : 0.0;
+            if(b<rot) {
+                float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(b/2)/float(rot));
+                float c=cos(theta), sn=sin(theta);
+                float y0=x0*c-x1*sn, y1=x1*c+x0*sn;
+                x0=y0; x1=y1;
+            }
+            put(p.c+row*dim+b,x0);
+            if(b+1<dim) put(p.c+row*dim+b+1,x1);
+        }
+        return;
+    }
     for(uint t=lane;t<dim;t+=64) {
         float x=readf(base+t)*readf(p.b+t)*inv;
         if(t<rot) {
@@ -309,10 +324,16 @@ void attention_long() {
         }
     }
 }
-// Op 13's merge for prompt batches, which have few splits: one workgroup
-// per head covers all channels without barriers. Arguments as op 13.
-void merge_head() {
-    uint dim=p.d, head=row, pos=w[p.e];
+// Op 13's merge for prompt batches: one workgroup per head covers all
+// channels. The per-split softmax factors are computed once into shared
+// memory (every lane used to recompute exp() for each of its channels).
+// Arguments as op 13.
+shared float merge_factors[64];
+#ifndef MERGE_HEADS
+#define MERGE_HEADS 1
+#endif
+void merge_head_body(uint head) {
+    uint dim=p.d, pos=w[p.e];
     if(pos<p.h) return;
     uint size=p.g==0 ? 16 : p.g;
     if(p.k!=0) {
@@ -321,18 +342,32 @@ void merge_head() {
     }
     uint count=min(p.f,(pos-p.h)/size+1), stride=dim+2;
     uint base=p.a+head*p.f*stride;
-    float mx=-1.0/0.0;
-    for(uint i=0;i<count;i++) mx=max(mx,readf(base+i*stride+dim));
-    float denom=0;
-    for(uint i=0;i<count;i++) denom+=exp(readf(base+i*stride+dim)-mx)*readf(base+i*stride+dim+1);
+    if(count>64) {
+        float mx=-1.0/0.0;
+        for(uint i=0;i<count;i++) mx=max(mx,readf(base+i*stride+dim));
+        float denom=0;
+        for(uint i=0;i<count;i++) denom+=exp(readf(base+i*stride+dim)-mx)*readf(base+i*stride+dim+1);
+        for(uint channel=lane;channel<dim;channel+=64) {
+            float acc=0;
+            for(uint i=0;i<count;i++) acc+=exp(readf(base+i*stride+dim)-mx)*readf(base+i*stride+channel);
+            put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
+        }
+        return;
+    }
+    float m=lane<count ? readf(base+lane*stride+dim) : -1.0/0.0;
+    float mx=subgroupMax(m);
+    float factor=lane<count ? exp(m-mx) : 0.0;
+    merge_factors[lane]=factor;
+    float denom=subgroupAdd(lane<count ? factor*readf(base+lane*stride+dim+1) : 0.0);
+    barrier();
     for(uint channel=lane;channel<dim;channel+=64) {
         float acc=0;
-        for(uint i=0;i<count;i++) {
-            uint at=base+i*stride;
-            acc+=exp(readf(at+dim)-mx)*readf(at+channel);
-        }
+        for(uint i=0;i<count;i++) acc+=merge_factors[i]*readf(base+i*stride+channel);
         put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
     }
+}
+void merge_head() {
+    for(uint hh=0;hh<MERGE_HEADS;hh++) merge_head_body(row*MERGE_HEADS+hh);
 }
 // One token, 256 router logits and eight selected experts. Break ties by
 // ascending expert ID. Normalizing the selected logits cancels the full
@@ -415,6 +450,9 @@ void block_convolution() {
     put(p.d+idx,v);
 }
 float max64(float x) {
+#ifdef SUBGROUP_SUM
+    return subgroupMax(x);
+#else
     scratch[lane]=x;
     barrier();
     for(uint s=32;s>0;s/=2) {
@@ -424,6 +462,7 @@ float max64(float x) {
     float peak=scratch[0];
     barrier();
     return peak;
+#endif
 }
 // Round to FP16 precision with ties to even (packHalf2x16 may round otherwise).
 float half_rtne(float v) {
@@ -453,9 +492,10 @@ float quantized_value(uint i) {
     return v;
 }
 // Ops 26 and 27 cover 256 values per workgroup.
+uint quant_row;
 void quant_stats() {
     for(uint k=0;k<4;k++) {
-        uint i=row*256+k*64+lane;
+        uint i=quant_row*256+k*64+lane;
         float v=quantized_value(i);
         if(p.d!=0) put(p.d+i,v);
         float y=p.e!=0 ? v*readf(p.e+i) : v;
@@ -484,7 +524,7 @@ void quant_scale() {
 // Q8 blocks of the token's values from its RMS factor and scale.
 void quantize_values(float inverse,float scale) {
     for(uint k=0;k<4;k++) {
-        uint i=row*256+k*64+lane;
+        uint i=quant_row*256+k*64+lane;
         float y=quantized_value(i)*(p.d!=0 ? readf(p.d+i) : 1.0)*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int sum=subgroupClusteredAdd(code,32);
@@ -510,6 +550,13 @@ void quantize_token_reduced() {
 }
 void quantize_token() {
     quantize_values(readf(p.e),readf(p.e+1));
+}
+// Prompt-wide variants: one workgroup covers four 256-value rows.
+void quant_stats_wide() {
+    for(uint r=0;r<4;r++) { quant_row=row*4+r; quant_stats(); }
+}
+void quantize_wide() {
+    for(uint r=0;r<4;r++) { quant_row=row*4+r; quantize_values(readf(p.e),readf(p.e+1)); }
 }
 // 34 (prompt rows): op 30 and op 27 without a norm, from the token's
 // absolute maximum, the largest of the 64 at e (a fused SwiGLU's): the same
@@ -570,6 +617,7 @@ void penalize() {
     }
 }
 void execute_token() {
+    quant_row=row;
     switch(OPCODE) {
     case 0: norm(); break;
     case 1: convolution(); break;
@@ -601,6 +649,8 @@ void execute_token() {
     case 23: softcap(); break;
     case 24: block_convolution(); break;
     case 26: quant_stats(); break;
+    case 35: quant_stats_wide(); break;
+    case 36: quantize_wide(); break;
     case 27: quantize_token(); break;
     case 30: quant_scale(); break;
     case 31: merge_head(); break;

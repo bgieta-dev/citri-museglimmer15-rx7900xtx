@@ -298,11 +298,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
       end
       base = @words
+      @scratch_base = base
       movable = spans.reject { |addr,_| locations.key?(addr) }
       placements,stop = pack_temporaries(movable,base,others.map(&:last))
       locations.merge!(placements)
       @temporary_conflicts = placement_conflicts([['generic', spans], *others], locations) if Graph.check_temporaries
       @words = stop
+      warn format('scratch base=%.3fGiB total=%.3fGiB scratch=%.3fGiB batch=%d', base*4/1073741824.0, stop*4/1073741824.0, (stop-base)*4/1073741824.0, @batch) if ENV['CITRI_ARENA_LOG']
       resolve = lambda do |word|
         addr = owner.call(word)
         next word unless addr

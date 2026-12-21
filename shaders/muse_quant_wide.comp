@@ -1,0 +1,60 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// Quantize one token row (width up to 20,480) to Q8 in one workgroup:
+// per-32-block absolute maxima, one scale from the row peak, codes and
+// block sums, matching decode.comp ops 30+27 bit for bit (the block peak
+// reduction order and half_rtne scale are the same).
+layout(local_size_x=1024) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint branch,branch_weight,residual,sum,norm_weight,qx,post_eps,eps,width,
+    branch_stride,residual_stride,sum_stride,qx_stride; } p;
+#define MAX_PARTS 20
+#define MAX_BLOCKS 640
+shared float block_peak[MAX_BLOCKS];
+shared float total_peak;
+float readf(uint at) { return uintBitsToFloat(w[at]); }
+float half_rtne(float v) {
+    uint bits=floatBitsToUint(v);
+    float n=uintBitsToFloat((bits+4095u+((bits>>13)&1u))&0xffffe000u);
+    if(abs(n)>65504.0) n=sign(v)*uintBitsToFloat(0x7f800000u);
+    if(abs(v)<1.0/16384.0) n=roundEven(v*16777216.0)*(1.0/16777216.0);
+    return n;
+}
+void main() {
+    uint tid=gl_LocalInvocationIndex, blocks=p.width/32, token=gl_WorkGroupID.y;
+    uint x=p.residual+token*p.residual_stride;
+    uint qx=p.qx+token*p.qx_stride;
+    float poison=gl_SubgroupSize==64 ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    bool head=tid%32==0;
+    float v[MAX_PARTS];
+    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+        uint at=1024*k+tid, i=min(at,p.width-1);
+        v[k]=readf(x+i);
+        float peak=subgroupClusteredMax(abs(v[k]),32);
+        if(head && at<p.width) block_peak[at/32]=peak;
+    }
+    barrier();
+    if(tid<64) {
+        float peak=0;
+        for(uint j=tid;j<blocks;j+=64) peak=max(peak,block_peak[j]);
+        [[unroll]] for(uint s=32;s>0;s/=2) peak=max(peak,subgroupShuffleXor(peak,s));
+        if(tid==0) total_peak=peak;
+    }
+    barrier();
+    float scale=half_rtne(max(total_peak/127.0,1.0/16777216.0))+poison;
+    uint lane=tid%32;
+    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+        uint i=1024*k+tid;
+        if(i>=p.width) break;
+        int code=clamp(int(roundEven(v[k]/scale)),-127,127);
+        int total=subgroupClusteredAdd(code,32);
+        uint q=qx+(i/32)*10, bits=uint(code)&255u;
+        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        if(lane==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
+        if(lane%4==0) w[q+1+lane/4]=packed;
+    }
+}

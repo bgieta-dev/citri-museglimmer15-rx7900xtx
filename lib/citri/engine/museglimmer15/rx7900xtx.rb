@@ -140,10 +140,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     finish = lambda do
       if call_bytes
         body = call_bytes.force_encoding('UTF-8').scrub
-        if (call = conversation.parse_call(body))
-          yield :tool_calls, [call.merge(index: calls)]
-          calls += 1
+        parsed = conversation.parse_calls(body)
+        if !parsed.empty?
+          yield :tool_calls, parsed.map { |c| c.merge(index: calls + parsed.index(c)) }
+          calls += parsed.size
         else
+          warn "citri: tool-call parse failed: " + body[0, 200].inspect
+
           content = text.call(:content)
           throw :stop, 'stop' unless content.write(body)
           content.finish
