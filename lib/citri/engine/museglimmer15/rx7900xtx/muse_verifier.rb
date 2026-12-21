@@ -45,16 +45,30 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def build_prompt_schedule
       widest = @batch
-      super
-      main = [@prompt_base, @prompt_params, @prompt_dispatches]
       @verify = {}
-      WIDTH_MODES.each_key do |width|
-        @batch = width
+      if widest >= 64
+        # Verification schedules and their workspace stay in the resident
+        # head of the arena; only the wide prompt schedule goes to the
+        # tail that is evicted to host memory during decode.
+        WIDTH_MODES.each_key do |width|
+          @batch = width
+          super
+          @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
+        end
+        @resident_words = @words
+        @batch = widest
         super
-        @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
+      else
+        super
+        main = [@prompt_base, @prompt_params, @prompt_dispatches]
+        WIDTH_MODES.each_key do |width|
+          @batch = width
+          super
+          @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
+        end
+        @batch = widest
+        @prompt_base, @prompt_params, @prompt_dispatches = main
       end
-      @batch = widest
-      @prompt_base, @prompt_params, @prompt_dispatches = main
     end
 
     def relocate_extra_schedules(resolve)
@@ -128,6 +142,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @history = [] if sampling&.penalties?
       @tokens = [] if track
       @position = 0
+      @profile_prompt = ENV['CITRI_PROFILE_PROMPT'] == '1'
+      @host_timing = ENV['CITRI_HOST_TIMING'] == '1'
+      @profile_sums = Hash.new(0.0)
+      @profile_batches = 0
+      @host_prep_ms = @host_run_ms = 0.0
+      @host_batches = 0
+    end
+
+    def set_tail_resident(on_device)
+      return if @tail_on_device == on_device
+      @tail_on_device = on_device
+      @active.each { |_, ctx, _| Compute.check(Compute.tail_resident(ctx, on_device)) }
     end
 
     def state_bytes = @active[0...-1].sum { |g, _, _| g.zero.sum { |_, words| words*4 } }
@@ -139,11 +165,28 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # The sliding-window rings (and the groups' other state) at the current
-    # position, as [states, nil] for the prompt cache.
-    def snapshot
+    # position, as [states, nil] for the prompt cache. begin_snapshot runs
+    # the device-to-staging copy now and returns a callable that copies
+    # staging into Ruby strings, so the prompt cache can defer that host
+    # copy to a thread overlapping the next segment's GPU work.
+    def begin_snapshot
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC) if @host_timing
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
-      [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.zero) }, nil]
+      t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC) if @host_timing
+      active = @active
+      host_timing = @host_timing
+      lambda do
+        result = [active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.zero) }, nil]
+        if host_timing
+          warn format('citri snapshot target: gpu-copy %.1f ms, read_state %.1f ms, %.1f MB',
+                      (t1-t0)*1000, (Process.clock_gettime(Process::CLOCK_MONOTONIC)-t1)*1000,
+                      result.first.sum(&:bytesize)/1e6)
+        end
+        result
+      end
     end
+
+    def snapshot = begin_snapshot.call
 
     # Back to `position`, whose snapshot holds the rings there (nil resets
     # them at position 0). Full-attention K/V past the position stay hidden
@@ -173,6 +216,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # and token count before the next run replaces its features.
     TAIL_BATCH = 64
     def prefill(ids, tails: false)
+      set_tail_resident(true)
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
       while offset < ids.size
@@ -190,6 +234,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         yield @position-n, n if block_given?
         offset += n
       end
+      if @profile_prompt && @profile_batches.positive?
+        total = @profile_sums.values.sum
+        warn format('citri profile-prompt: %d batches, gpu %.1f ms/batch', @profile_batches, total/@profile_batches)
+        @profile_sums.sort_by { |_,ms| -ms }.each do |label,ms|
+          warn format('citri profile-prompt:   %-28s %8.2f ms/batch %5.1f%%', label, ms/@profile_batches, 100*ms/total)
+        end
+      end
+      if @host_timing && @host_batches.positive?
+        warn format('citri host-timing: %d batches, prep %.2f ms/batch, run+wait %.2f ms/batch',
+                    @host_batches, @host_prep_ms/@host_batches, @host_run_ms/@host_batches)
+      end
     end
 
     # The five tap groups' contexts and the word offsets of their feature
@@ -203,6 +258,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def step(id)
+      set_tail_resident(false)
       row = forward([id], 0, true).first
       @tokens&.push(id)
       row
@@ -210,6 +266,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Rows describe the distribution after each input (anchor first).
     def verify(ids)
+      set_tail_resident(false)
       raise ArgumentError, 'verification widths are 1 to 8' unless ids.size.between?(1, 8)
       @pending = [@position, ids.dup]
       rows = forward(ids, ids.size == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(ids.size), true)
@@ -231,6 +288,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
 
     def forward(ids, mode, head, pad: ids.size)
+      host_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC) if @host_timing && mode == 1
       graph, _, arena = @active.first
       images = ids if ids.any?(&:negative?)
       ids = plain(ids) if images
@@ -256,7 +314,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         history = g.write_penalty_history(a, @history, ids)
         @history = history unless @pending
       end
+      if host_t0
+        host_t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @host_prep_ms += (host_t1-host_t0)*1000
+      end
       Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode))
+      if host_t0
+        @host_run_ms += (Process.clock_gettime(Process::CLOCK_MONOTONIC)-host_t1)*1000
+        @host_batches += 1
+      end
+      if @profile_prompt && mode == 1
+        @active[0...-1].each { |g, ctx, _| g.prompt_times(ctx).each { |k,ms| @profile_sums[k] += ms } }
+        @profile_batches += 1
+      end
       @position += ids.size
       return unless head
       g, _, a = @active.last

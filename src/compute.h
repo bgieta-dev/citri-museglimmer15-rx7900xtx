@@ -17,6 +17,9 @@ void citri_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], u
 void citri_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
 void citri_record(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups);
 int citri_upload(Compute *c);
+int citri_tail_resident(Compute *c, int on_device);
+int citri_touch_local(Compute *c);
+int citri_realloc_local(Compute *c);
 int citri_upload_region(Compute *c, Compute *owner, uint32_t offset);
 int citri_transfer_kv(Compute *c, uint32_t offset, uint32_t scratch, uint32_t bytes, int upload);
 int citri_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count);

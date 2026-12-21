@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_TIMESTAMPS 8192
 #define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
@@ -23,7 +24,8 @@ struct Compute {
     uint32_t workspace_bytes;
     int owns_workspace, borrows_local;
     uint32_t private_mask, shared_mask;
-    VkDeviceMemory local_memory;
+    VkDeviceMemory local_memory, tail_memory, tail_device_memory, scratch_memory;
+    VkDeviceSize tail_split, tail_end; uint32_t tail_local_type, tail_host_type; int tail_on_device;
     VkBuffer buffer;
     VkDeviceMemory memory;
     void *mapped;
@@ -62,6 +64,9 @@ void citri_free(Compute *c) {
         }
         if (!c->borrows_local) vkDestroyBuffer(c->device, c->local_buffer, NULL);
         vkFreeMemory(c->device, c->local_memory, NULL);
+        vkFreeMemory(c->device, c->tail_memory, NULL);
+        vkFreeMemory(c->device, c->tail_device_memory, NULL);
+        vkFreeMemory(c->device, c->scratch_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
@@ -291,10 +296,13 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
             .storageBuffer16BitAccess = cooperative, .pNext = &v12};
         if (!cooperative) v12.pNext = NULL;
         v13.pNext = &v11;
-        const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME};
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT memprio = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT, .memoryPriority = VK_TRUE};
+        v13.pNext = &memprio; memprio.pNext = &v11;
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
-            .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
+            .enabledExtensionCount = cooperative ? 2u : 1u,
+            .ppEnabledExtensionNames = cooperative ? extensions : extensions + 1};
         CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
     }
@@ -435,24 +443,282 @@ static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAcce
 // cross the host bus on replay. The other callers can still use a mapped arena.
 static int allocate_local(Compute *c) {
     VkResult rc;
+    const char *res_env = getenv("CITRI_RESIDENT_BYTES");
+    uint32_t resident = res_env ? (uint32_t)strtoul(res_env, NULL, 10) : 0;
+    int sparse = resident && resident < c->bytes;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
+        .flags = sparse ? (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) : 0,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->local_buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-    uint32_t i = 0;
-    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
-    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
-    CHECK(check_budget(c, i, req.size));
+    uint32_t local_i = UINT32_MAX, host_i = UINT32_MAX;
+    for (uint32_t j = 0; j < mem.memoryTypeCount; j++) {
+        if (!(req.memoryTypeBits & (1u << j))) continue;
+        VkMemoryPropertyFlags f = mem.memoryTypes[j].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && local_i == UINT32_MAX) local_i = j;
+        if ((f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+            !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && host_i == UINT32_MAX) host_i = j;
+    }
+    if (local_i == UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (!sparse) {
+        /* An evictable arena (the drafter's) may exceed the heap budget:
+         * RADV keeps most of it resident and spills the rest, and
+         * citri_realloc_local re-places it after the verifier's prefill
+         * tail is dropped, before decode. Measured on the RX 7900 XT,
+         * that placement drafts at full speed, while a host-memory
+         * arena is about twenty times slower. Other arenas that do not
+         * fit start in host memory instead of failing. */
+        uint32_t type = local_i;
+        if (check_budget(c, local_i, req.size) != VK_SUCCESS && !getenv("CITRI_EVICTABLE_ARENA")) {
+            if (host_i == UINT32_MAX) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            type = host_i;
+        }
+        VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = req.size, .memoryTypeIndex = type};
+        CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
+        CHECK(vkBindBufferMemory(c->device, c->local_buffer, c->local_memory, 0));
+        return VK_SUCCESS;
+    }
+    if (host_i == UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkDeviceSize gran = 2097152;
+    VkDeviceSize split = (resident + gran - 1) / gran * gran;
+    if (split >= c->bytes) split = c->bytes / gran * gran;
+    const char *scratch_env = getenv("CITRI_SCRATCH_OFFSET");
+    uint32_t scratch = scratch_env ? (uint32_t)strtoul(scratch_env, NULL, 10) : 0;
+    VkDeviceSize tail_end = c->bytes;
+    if (scratch && scratch < c->bytes) {
+        tail_end = scratch / gran * gran;
+        if (tail_end <= split) tail_end = c->bytes;
+    }
+    /* The tail starts device-resident but is dropped to host memory before
+     * the drafter is loaded, so guard only the permanently resident part
+     * (head plus scratch) against the VRAM budget. */
+    CHECK(check_budget(c, local_i, split + (c->bytes - tail_end)));
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size, .memoryTypeIndex = i};
+        .allocationSize = split, .memoryTypeIndex = local_i};
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
-    CHECK(vkBindBufferMemory(c->device, c->local_buffer, c->local_memory, 0));
+    alloc.allocationSize = tail_end - split;
+    alloc.memoryTypeIndex = host_i;
+    CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->tail_memory));
+    alloc.memoryTypeIndex = local_i;
+    CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->tail_device_memory));
+    VkSparseMemoryBind binds[3] = {
+        {.resourceOffset = 0, .size = split, .memory = c->local_memory, .memoryOffset = 0},
+        {.resourceOffset = split, .size = tail_end - split, .memory = c->tail_device_memory, .memoryOffset = 0},
+        {0, 0, VK_NULL_HANDLE, 0}};
+    uint32_t nbinds = 2;
+    if (tail_end < c->bytes) {
+        alloc.allocationSize = c->bytes - tail_end;
+        alloc.memoryTypeIndex = local_i;
+        CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->scratch_memory));
+        binds[2] = (VkSparseMemoryBind){.resourceOffset = tail_end, .size = c->bytes - tail_end,
+            .memory = c->scratch_memory, .memoryOffset = 0};
+        nbinds = 3;
+    }
+    VkSparseBufferMemoryBindInfo binfo = {.buffer = c->local_buffer, .bindCount = nbinds, .pBinds = binds};
+    VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+        .bufferBindCount = 1, .pBufferBinds = &binfo};
+    VkFence fence;
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    CHECK(vkCreateFence(c->device, &fi, NULL, &fence));
+    rc = vkQueueBindSparse(c->queue, 1, &bind, fence);
+    if (rc == VK_SUCCESS) rc = vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(c->device, fence, NULL);
+    if (rc != VK_SUCCESS) goto fail;
+    c->tail_split = split; c->tail_end = tail_end; c->tail_local_type = local_i; c->tail_host_type = host_i; c->tail_on_device = 1;
+    fprintf(stderr, "sparse arena: resident %llu MiB VRAM, tail %llu MiB host\n",
+            (unsigned long long)(split >> 20), (unsigned long long)((tail_end - split) >> 20));
     return VK_SUCCESS;
 fail:
+    return rc;
+}
+
+// Move the arena tail (prefill/verify schedules and scratch) between host
+// memory (decode: VRAM holds weights, KV and the drafter) and VRAM
+// (prefill: the drafter is idle and may be evicted).
+int citri_tail_resident(Compute *c, int on_device) {
+    if (!c->tail_split || c->tail_on_device == on_device) return VK_SUCCESS;
+    VkResult rc;
+    if (on_device && !c->tail_device_memory) {
+        VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = c->tail_end - c->tail_split, .memoryTypeIndex = c->tail_local_type};
+        rc = vkAllocateMemory(c->device, &alloc, NULL, &c->tail_device_memory);
+        if (rc != VK_SUCCESS) return rc;
+    }
+    VkSparseMemoryBind bind1 = {.resourceOffset = c->tail_split, .size = c->tail_end - c->tail_split,
+        .memory = on_device ? c->tail_device_memory : c->tail_memory, .memoryOffset = 0};
+    VkSparseBufferMemoryBindInfo binfo = {.buffer = c->local_buffer, .bindCount = 1, .pBinds = &bind1};
+    VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+        .bufferBindCount = 1, .pBufferBinds = &binfo};
+    VkFence fence;
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    rc = vkCreateFence(c->device, &fi, NULL, &fence);
+    if (rc != VK_SUCCESS) return rc;
+    rc = vkQueueBindSparse(c->queue, 1, &bind, fence);
+    if (rc == VK_SUCCESS) rc = vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(c->device, fence, NULL);
+    if (rc == VK_SUCCESS && on_device) {
+        VkCommandBuffer tmp;
+        VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        rc = vkAllocateCommandBuffers(c->device, &ca, &tmp);
+        if (rc == VK_SUCCESS) {
+            VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            // Restore the tail from its host copy. c->buffer cannot be the
+            // source: compact staging replaced it with a small ranges
+            // buffer, so reading at tail_split is out of bounds.
+            VkBuffer tail_buf = VK_NULL_HANDLE;
+            VkBufferCreateInfo tbi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = c->tail_end - c->tail_split,
+                .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+            rc = vkCreateBuffer(c->device, &tbi, NULL, &tail_buf);
+            if (rc == VK_SUCCESS) rc = vkBindBufferMemory(c->device, tail_buf, c->tail_memory, 0);
+            if (rc != VK_SUCCESS) { vkFreeCommandBuffers(c->device, c->commands, 1, &tmp); return rc; }
+            vkBeginCommandBuffer(tmp, &begin);
+            VkBufferCopy copy = {0, c->tail_split, c->tail_end - c->tail_split};
+            vkCmdCopyBuffer(tmp, tail_buf, c->local_buffer, 1, &copy);
+            VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            vkCmdPipelineBarrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 1, &mb, 0, NULL, 0, NULL);
+            vkEndCommandBuffer(tmp);
+            VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+            rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+            if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+            vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+            vkDestroyBuffer(c->device, tail_buf, NULL);
+        }
+    }
+    if (rc == VK_SUCCESS) {
+        c->tail_on_device = on_device;
+        if (!on_device && c->tail_device_memory) {
+            vkFreeMemory(c->device, c->tail_device_memory, NULL);
+            c->tail_device_memory = VK_NULL_HANDLE;
+        }
+    }
+    return rc;
+}
+
+// Copy the device arena onto itself to fault it back into VRAM after
+// another allocation that forced it out has been freed.
+int citri_touch_local(Compute *c) {
+    if (!c->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer tmp;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkResult rc = vkAllocateCommandBuffers(c->device, &ca, &tmp);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(tmp, &begin);
+    VkBufferCopy copy = {0, 0, c->bytes};
+    vkCmdCopyBuffer(tmp, c->local_buffer, c->local_buffer, 1, &copy);
+    vkEndCommandBuffer(tmp);
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+    rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+    vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+    return rc;
+}
+
+// Free and reallocate the device arena and re-upload it from the mapped
+// staging arena, so it lands in VRAM freed since its first allocation.
+int citri_realloc_local(Compute *c) {
+    if (!c->local_buffer || c->borrows_local) return VK_ERROR_INITIALIZATION_FAILED;
+    vkQueueWaitIdle(c->queue);
+    VkBuffer staging; VkDeviceMemory staging_memory;
+    {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkResult rc0 = vkCreateBuffer(c->device, &bi, NULL, &staging);
+        if (rc0 != VK_SUCCESS) return rc0;
+        VkMemoryRequirements req; vkGetBufferMemoryRequirements(c->device, staging, &req);
+        VkPhysicalDeviceMemoryProperties mem; vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+        uint32_t hi = UINT32_MAX;
+        for (uint32_t j = 0; j < mem.memoryTypeCount; j++) {
+            if (!(req.memoryTypeBits & (1u << j))) continue;
+            VkMemoryPropertyFlags f = mem.memoryTypes[j].propertyFlags;
+            if ((f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                    (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+                !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { hi = j; break; }
+        }
+        if (hi == UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
+        VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = req.size, .memoryTypeIndex = hi};
+        rc0 = vkAllocateMemory(c->device, &alloc, NULL, &staging_memory);
+        if (rc0 != VK_SUCCESS) return rc0;
+        rc0 = vkBindBufferMemory(c->device, staging, staging_memory, 0);
+        if (rc0 != VK_SUCCESS) return rc0;
+    }
+    {
+        VkCommandBuffer tmp;
+        VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        VkResult rc0 = vkAllocateCommandBuffers(c->device, &ca, &tmp);
+        if (rc0 != VK_SUCCESS) return rc0;
+        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(tmp, &begin);
+        VkBufferCopy copy = {0, 0, c->bytes};
+        vkCmdCopyBuffer(tmp, c->local_buffer, staging, 1, &copy);
+        vkEndCommandBuffer(tmp);
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+        rc0 = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+        if (rc0 == VK_SUCCESS) rc0 = vkQueueWaitIdle(c->queue);
+        vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+        if (rc0 != VK_SUCCESS) return rc0;
+    }
+    vkDestroyBuffer(c->device, c->local_buffer, NULL);
+    c->local_buffer = VK_NULL_HANDLE;
+    vkFreeMemory(c->device, c->local_memory, NULL);
+    c->local_memory = VK_NULL_HANDLE;
+    vkFreeMemory(c->device, c->tail_memory, NULL);
+    c->tail_memory = VK_NULL_HANDLE;
+    vkFreeMemory(c->device, c->tail_device_memory, NULL);
+    c->tail_device_memory = VK_NULL_HANDLE;
+    vkFreeMemory(c->device, c->scratch_memory, NULL);
+    c->scratch_memory = VK_NULL_HANDLE;
+    c->tail_split = 0; c->tail_end = 0; c->tail_on_device = 0;
+    // The freed VRAM BO is reclaimed asynchronously; allocating the new
+    // arena immediately can see VRAM as still occupied and land in GTT,
+    // alternating placement on every request. Wait for reclaim first.
+    vkDeviceWaitIdle(c->device);
+    struct timespec ts = {0, 100*1000*1000};
+    nanosleep(&ts, NULL);
+    VkResult rc = allocate_local(c);
+    if (rc != VK_SUCCESS) return rc;
+    VkDescriptorBufferInfo db = {c->local_buffer, 0, c->bytes};
+    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    VkCommandBuffer tmp;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    rc = vkAllocateCommandBuffers(c->device, &ca, &tmp);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vkBeginCommandBuffer(tmp, &begin);
+    VkBufferCopy copy = {0, 0, c->bytes};
+    vkCmdCopyBuffer(tmp, staging, c->local_buffer, 1, &copy);
+    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    vkCmdPipelineBarrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
+    vkEndCommandBuffer(tmp);
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+    rc = vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE);
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(c->queue);
+    vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+    vkDestroyBuffer(c->device, staging, NULL);
+    vkFreeMemory(c->device, staging_memory, NULL);
     return rc;
 }
 
@@ -489,6 +755,14 @@ int citri_upload_region(Compute *c, Compute *owner, uint32_t offset) {
     CHECK(vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE));
     CHECK(vkQueueWaitIdle(c->queue));
     vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+    if (c->tail_memory && c->tail_split && c->mapped) {
+        void *tail_mapped;
+        rc = vkMapMemory(c->device, c->tail_memory, 0, c->tail_end - c->tail_split, 0, &tail_mapped);
+        if (rc == VK_SUCCESS) {
+            memcpy(tail_mapped, (char *)c->mapped + c->tail_split, c->tail_end - c->tail_split);
+            vkUnmapMemory(c->device, c->tail_memory);
+        }
+    }
     return VK_SUCCESS;
 fail:
     return rc;

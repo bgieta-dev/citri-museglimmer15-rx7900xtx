@@ -49,10 +49,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # The drafter needs the features of the last positions of its window.
-    def prefill_segment(ids, pos, stop, timings)
+    # Segments whose checkpoint will be thinned away (checkpoint: false)
+    # skip injection entirely; see PromptCache#generate.
+    def prefill_segment(ids, pos, stop, timings, checkpoint: true)
       window = @draft_model&.metadata&.fetch('dflash.attention.sliding_window')
       # Everything before this suffix falls out of the drafter's sliding window.
-      @drafter.rewind(nil) if @drafter && stop-pos > window
+      @drafter.rewind(nil) if @drafter && checkpoint && stop-pos > window
       tail = stop-(window || 0)
       @target.prefill(ids.slice(pos, stop-pos), tails: true) do |first, n|
         begin
@@ -66,9 +68,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           end
           raise
         end
-        next unless @drafter
+        next unless @drafter && checkpoint
         from = [tail, first].max
         @drafter.inject(from, from-first, first+n-from) if first+n > from
+      end
+      if ENV['CITRI_HOST_TIMING'] == '1' && @drafter
+        s = @drafter.seconds
+        warn format('citri inject: segment %d..%d checkpoint=%s, total inject %.1f ms in %d runs',
+                    pos, stop, checkpoint, (s[:inject] || 0)*1000, s[:injections] || 0)
       end
     end
 
@@ -78,8 +85,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @drafter&.inject(boundary, 0, 1, defer: true)
       timings&.finish_prompt
       if @drafter
-        MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, WIDTH, sampling, rng,
+        # Drop the prefill tail first: the drafter arena starts in host
+        # memory on a 20GB card, and reupload can only move it into VRAM
+        # once the tail's device memory is freed.
+        @target.set_tail_resident(false)
+        @drafter.reupload
+        rounds, emitted, proposed, accepted, elapsed = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, WIDTH, sampling, rng,
                           Random.new(seed ^ 0x85ebca6b), CONFIDENCE, &emit)
+        if rounds.positive?
+          warn format('citri decode-stats: %d rounds, %d emitted, %.2f tok/round, %d/%d accepted, draft %.2f ms/round, verify %.2f ms/round, features %.2f ms/round',
+                      rounds, emitted, emitted.to_f/rounds, accepted, proposed,
+                      elapsed[:draft]*1000/rounds, elapsed[:verify_run]*1000/rounds, elapsed[:features]*1000/rounds)
+        end
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab, token)

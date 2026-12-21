@@ -16,7 +16,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def self.plain(ids) = ids.map { |id| id.negative? ? TOKEN : id }
 
     def initialize(mmproj, vocab, width, threads: Etc.nprocessors, budget: 1024**3)
-      @handle = Vision.native_open(mmproj, vocab, width, threads)
+      @mmproj, @vocab, @threads = mmproj, vocab, threads
+      # GPU mode: open the encoder only for the duration of an encode so
+      # the mmproj does not hold VRAM between image requests.
+      @gpu = !ENV["CITRI_VISION_GPU"].nil?
+      @handle = Vision.native_open(mmproj, vocab, width, threads) unless @gpu
       @width, @budget = width, budget
       @by_digest, @by_index = {}, {}
       @next = 0
@@ -33,7 +37,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       image = @lock.synchronize do
         digest = Digest::SHA256.digest(bytes)
         @by_digest[digest] ||= begin
-          embeddings, positions, n_pos, = Vision.encode(@handle, bytes)
+          embeddings, positions, n_pos, = encode(bytes)
           count = embeddings.bytesize / (@width*4)
           raise ArgumentError, 'image has too many tokens' if count >= SPAN
           image = Image.new(@next, embeddings, positions.unpack('L*').each_slice(3).to_a, n_pos, count)
@@ -59,6 +63,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     private
+
+    def encode(bytes)
+      return Vision.encode(@handle, bytes) unless @gpu
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      handle = Vision.native_open(@mmproj, @vocab, @width, @threads)
+      begin
+        result = Vision.encode(handle, bytes)
+        warn format("citri vision-gpu encode: %.2f s", Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)
+        result
+      ensure
+        Vision.close(handle)
+      end
+    end
 
     def evict
       while @by_index.size > 1 && @by_index.sum { |_,image| image.embeddings.bytesize } > @budget

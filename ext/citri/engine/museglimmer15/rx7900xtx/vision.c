@@ -8,6 +8,7 @@
 #include "mtmd-helper.h"
 
 #include <string.h>
+#include <stdlib.h>
 
 static VALUE vision_class;
 
@@ -40,7 +41,7 @@ static void free_bitmap(struct mtmd_helper_bitmap_wrapper *w) {
 
 static VALUE vision_open(VALUE self, VALUE path, VALUE vocab, VALUE width, VALUE threads) {
     struct mtmd_context_params params = mtmd_context_params_default();
-    params.use_gpu = false;
+    params.use_gpu = getenv("CITRI_VISION_GPU") != NULL;
     params.use_mmap = true;
     params.n_threads = NUM2INT(threads);
     params.print_timings = false;

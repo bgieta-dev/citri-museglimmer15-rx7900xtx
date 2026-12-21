@@ -95,31 +95,42 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       text << '<|start|>assistant'
     end
 
-    # A function call from the body of a message to a tool recipient, or nil
-    # when it does not parse or names no known function.
-    def parse_call(text)
-      match = %r{\A\s*<atem:function_calls>\s*<atem:invoke name="([^"]*)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>\s*\z}m.match(text)
-      return unless match
-      name = unescape(match[1])
-      return unless (properties = @schemas[name])
-      args = {}
-      rest = match[2]
-      until rest.empty?
-        param = %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m.match(rest)
-        return unless param
-        key, val = unescape(param[1]), param[2]
-        schema = properties[key]
-        if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
-          begin
-            val = JSON.parse(val)
-          rescue JSON::ParserError
-            # Some schemas allow either strings or other JSON values.
+    # Function calls from the body of a message to a tool recipient.
+    # Tolerant: multiple invokes, surrounding text, namespaced names.
+    def parse_calls(text)
+      calls = []
+      text.scan(%r{<atem:invoke name="([^"]*)">\s*(.*?)\s*</atem:invoke>}m) do |raw_name, inner|
+        name = unescape(raw_name)
+        name = name.split(".").last unless @schemas.key?(name)
+        properties = @schemas[name]
+        next unless properties
+        args = {}
+        ok = true
+        rest = inner.strip
+        until rest.empty?
+          param = %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m.match(rest)
+          unless param
+            ok = false
+            break
           end
+          key, val = unescape(param[1]), param[2]
+          schema = properties[key]
+          if schema.is_a?(Hash) && schema["type"] && schema["type"] != "string"
+            begin
+              val = JSON.parse(val)
+            rescue JSON::ParserError
+            end
+          end
+          args[key] = val
+          rest = param.post_match
         end
-        args[key] = val
-        rest = param.post_match
+        calls << {id: "call_#{SecureRandom.hex(10)}", type: "function", function: {name: name, arguments: JSON.generate(args)}} if ok
       end
-      {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: name, arguments: JSON.generate(args)}}
+      calls
+    end
+
+    def parse_call(text)
+      parse_calls(text).first
     end
 
     # Python's json.dumps with its default separators, as the template's

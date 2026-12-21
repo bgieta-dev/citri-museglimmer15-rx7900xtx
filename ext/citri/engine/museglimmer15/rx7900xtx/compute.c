@@ -133,7 +133,8 @@ typedef struct {
     Compute *owner;
 } Submission;
 
-enum { SUBMIT_RUN, SUBMIT_FINISH, SUBMIT_DRAFT, SUBMIT_UPLOAD, SUBMIT_CHAIN, SUBMIT_TARGET };
+enum { SUBMIT_RUN, SUBMIT_FINISH, SUBMIT_DRAFT, SUBMIT_UPLOAD, SUBMIT_CHAIN, SUBMIT_TARGET,
+       SUBMIT_TAIL, SUBMIT_REALLOC };
 
 static void *submit_body(void *data) {
     Submission *s = data;
@@ -146,6 +147,8 @@ static void *submit_body(void *data) {
     case SUBMIT_TARGET:
         s->status = citri_run_target(s->items, s->count, s->head, s->mode, s->restore, s->checkpoint);
         break;
+    case SUBMIT_TAIL: s->status = citri_tail_resident(s->c, s->head); break;
+    case SUBMIT_REALLOC: s->status = citri_realloc_local(s->c); break;
     }
     return NULL;
 }
@@ -198,6 +201,16 @@ static VALUE r_upload_region(VALUE self, VALUE ctx, VALUE owner, VALUE offset) {
 
 static VALUE r_upload(VALUE self, VALUE ctx) {
     Submission s = {.kind = SUBMIT_UPLOAD, .c = gpu(ctx)};
+    return submit(&s);
+}
+
+static VALUE r_tail_resident(VALUE self, VALUE ctx, VALUE on_device) {
+    Submission s = {.kind = SUBMIT_TAIL, .c = gpu(ctx), .head = RTEST(on_device)};
+    return submit(&s);
+}
+
+static VALUE r_touch_local(VALUE self, VALUE ctx) {
+    Submission s = {.kind = SUBMIT_REALLOC, .c = gpu(ctx)};
     return submit(&s);
 }
 
@@ -382,6 +395,8 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
+    rb_define_singleton_method(mod, "tail_resident", r_tail_resident, 2);
+    rb_define_singleton_method(mod, "touch_local", r_touch_local, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);
