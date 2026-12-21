@@ -15,7 +15,7 @@ This repository is the `MuseGlimmer15/RX7900XTX` engine of Citri. The `citri` co
 
 ## Install Using Gem
 
-Installing the gem builds the engine. It needs Ruby 3.2 or later with its development headers, Git, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, and `glslc`.
+Installing the gem builds the engine. It needs Ruby 3.2 or later with its development headers, Git, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, and `glslc` from shaderc 2025.2 or later.
 
 ```sh
 gem install citri-museglimmer15-rx7900xtx
