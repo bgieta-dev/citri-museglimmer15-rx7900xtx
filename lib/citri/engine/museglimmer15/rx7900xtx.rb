@@ -124,6 +124,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   end
   private :plan_memory
 
+  # The prompt cache, for the core's session files (POST /slots).
+  def prompt_cache = @cache
+
   def close
     @cache&.close
     @images&.close
