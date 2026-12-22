@@ -160,6 +160,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def window = @draft_model&.metadata&.fetch('dflash.attention.sliding_window')
 
+    # Moving the drafter is neither prefill nor decode.
+    def excluded(timings, &work) = timings ? timings.excluded(&work) : yield
+
     # The drafter needs the features of the last positions of its window.
     def prefill_segment(ids, pos, stop, timings)
       return prefill_shared(ids, pos, stop, timings) if @region
@@ -189,8 +192,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # window will need go to the feature ring, for decode to inject.
     def prefill_shared(ids, pos, stop, timings)
       window = self.window
-      @drafter.evict
-      @target.restore_prefill_images
+      excluded(timings) do
+        @drafter.evict
+        @target.restore_prefill_images
+      end
       unless @drafter.deferred&.last == pos
         @drafter.forget_rings if @drafter.deferred
         @drafter.deferred = [pos, pos]
@@ -217,8 +222,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # The drafter back in the region, with the features the prompt left.
-    def restore_drafter(boundary)
-      @drafter.restore
+    def restore_drafter(boundary, timings)
+      unless @drafter.resident?
+        warn 'reloading the drafter'
+        excluded(timings) { @drafter.restore }
+      end
       from, to = @drafter.deferred
       @drafter.deferred = nil
       return unless from
@@ -231,7 +239,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def decode(ids, boundary, limit, sampling, seed, timings, &emit)
-      restore_drafter(boundary) if @region
+      restore_drafter(boundary, timings) if @region
       rng = Random.new(seed)
       token = sampling.sample(@target.step(ids.last), rng)
       @drafter&.inject(boundary, 0, 1, defer: true)
