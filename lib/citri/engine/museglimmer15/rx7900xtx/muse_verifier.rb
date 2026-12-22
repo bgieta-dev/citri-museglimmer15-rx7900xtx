@@ -63,14 +63,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @prompt_base, @prompt_params, @prompt_dispatches = main
     end
 
-    # Raises unless only the prefill schedule reads its span: the decode
-    # step's dispatches and the verification schedules must not.
-    def check_prefill_span
-      first, last = @prefill_span
+    # What only the prefill schedule reads, as words first...last: its span
+    # and, with split temporaries, the batch-wide temporaries.
+    def prefill_ranges = [@prefill_span, prefill_temporaries].compact
+
+    # Raises unless only the prefill schedule reads prefill_ranges: the
+    # decode step's dispatches and the verification schedules must not.
+    def check_prefill_ranges
+      ranges = prefill_ranges
       words = @dispatches.flat_map { |_, _, args| args } +
               @verify.each_value.flat_map { |_, data, ops| data.unpack('L*') + ops.flat_map { |op| op[1].unpack('L*') } }
-      word = words.find { |w| w >= first && w < last }
-      raise format('decoding reads the prefill workspace (word %d of %d...%d)', word, first, last) if word
+      word = words.find { |w| ranges.any? { |first, last| w >= first && w < last } }
+      raise format('decoding reads the prefill workspace (word %d of %p)', word, ranges) if word
     end
 
     # The byte ranges of the span to restore before prefilling: the prefill
@@ -80,7 +84,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       zero = @zero.select { |offset, words| offset >= first && offset+words <= last }
       [[@prompt_base*4, @prompt_params.bytesize]] + zero.map { |offset, words| [offset*4, words*4] }
     end
-    public :prefill_span, :check_prefill_span, :prefill_image_ranges
+    public :prefill_span, :prefill_ranges, :check_prefill_ranges, :prefill_image_ranges
 
     def relocate_extra_schedules(resolve)
       super
@@ -227,7 +231,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Before prefilling after the drafter used the shared region: the
     # groups' prefill parameters and zeroed buffers.
     def restore_prefill_images
-      @active.each { |g, ctx, _| Compute.check(Compute.restore_image(ctx)) if g.shared_span }
+      @active.each { |g, ctx, _| Compute.check(Compute.restore_image(ctx)) if g.shared_spans }
     end
 
     # Rows row...row+count of the last run (positions position...) into the

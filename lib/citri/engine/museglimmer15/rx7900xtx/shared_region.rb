@@ -4,9 +4,9 @@ require_relative 'compute'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Device memory that the verifier groups' prefill workspaces and the
-  # drafter's arena use in turn, when the card cannot hold both: each
-  # group's prefill span (MuseVerifierGraph#prefill_span) sits at its own
-  # offset, and the drafter's whole arena over all of them. The verifier
+  # drafter's arena use in turn, when the card cannot hold both: what only
+  # each group's prefill reads (MuseVerifierGraph#prefill_ranges) sits at
+  # its own offset, and the drafter's whole arena over all of them. The verifier
   # restores its spans' parameters before it prefills, and the drafter its
   # arena (from a host image) before it decodes; ResidentDrafter keeps track.
   class SharedRegion
@@ -15,16 +15,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def initialize(verifiers, drafter)
       @verifiers, @drafter = verifiers, drafter
-      verifiers.each(&:check_prefill_span)
+      verifiers.each(&:check_prefill_ranges)
     end
 
     # Before graph's upload: binds its part of the arena to the region.
     def place(graph, ctx, lifetime)
       raise ArgumentError, 'a shared region needs a lifetime' unless lifetime
       layout(ctx, lifetime) unless @region
-      offset, start, length = @placements[graph]
-      return unless length
-      Compute.check(Compute.place_in_region(ctx, @region, offset, start, length))
+      offset, ranges = @placements[graph]
+      return unless ranges
+      Compute.check(Compute.place_in_region(ctx, @region, offset, ranges.flatten.pack('Q*')))
     end
 
     # After graph's upload: the host image of what the other users overwrite.
@@ -45,14 +45,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @placements = {}
       at = 0
       @verifiers.each do |g|
-        first, last = g.prefill_span.map { |word| word*4 }
-        start, stop = (first+page-1)/page*page, last/page*page
-        next if stop <= start
-        g.shared_span = g.prefill_span
-        @placements[g] = [at, start, stop-start]
-        at += stop-start
+        ranges = g.prefill_ranges.filter_map do |first, last|
+          start, stop = (first*4+page-1)/page*page, last*4/page*page
+          [start, stop-start] if stop > start
+        end
+        next if ranges.empty?
+        g.shared_spans = g.prefill_ranges
+        @placements[g] = [at, ranges]
+        at += ranges.sum(&:last)
       end
-      @placements[@drafter] = [0, 0, @drafter.arena_bytes]
+      @placements[@drafter] = [0, [[0, @drafter.arena_bytes]]]
       @saved_bytes = at
       region = @region = Compute.create_region(ctx, [at, (@drafter.arena_bytes+page-1)/page*page].max)
       lifetime.defer { Compute.free_region(region) }

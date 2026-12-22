@@ -34,13 +34,15 @@ struct Compute {
     int owns_workspace, borrows_local;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
-    /* With a region, the arena's bytes region_start... (region_length of
-     * them; all of the arena when it is the whole size) live in the region
-     * at region_offset. image keeps host copies of ranges to restore after
-     * another user of the region overwrote them. side is a device buffer of
-     * the arena's own (the verifier's feature ring). */
+    /* With a region, region_count ranges of the arena (byte start and
+     * length pairs in region_ranges, ascending) live consecutively in the
+     * region from region_offset; one range of the whole size places all of
+     * the arena. image keeps host copies of ranges to restore after another
+     * user of the region overwrote them. side is a device buffer of the
+     * arena's own (the verifier's feature ring). */
     CitriRegion *region;
-    VkDeviceSize region_offset, region_start, region_length;
+    VkDeviceSize region_offset, *region_ranges;
+    uint32_t region_count;
     uint32_t image_count;
     VkBuffer side;
     VkDeviceMemory side_memory;
@@ -96,6 +98,7 @@ void citri_free(Compute *c) {
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
     free(c->spans);
     free(c->image_copies);
+    free(c->region_ranges);
     free(c);
 }
 
@@ -473,7 +476,7 @@ static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    int sparse = c->region && c->region_length < c->bytes;
+    int sparse = c->region && !(c->region_count == 1 && c->region_ranges[0] == 0 && c->region_ranges[1] == c->bytes);
     if (sparse)
         bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
@@ -482,35 +485,57 @@ static int allocate_local(Compute *c) {
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
     if (c->region) {
         CitriRegion *r = c->region;
-        VkDeviceSize start = c->region_start, length = sparse ? c->region_length : req.size;
-        if (!(req.memoryTypeBits & (1u << r->type)) || start % req.alignment || length % req.alignment ||
-            c->region_offset % req.alignment || start + length > req.size || c->region_offset + length > r->bytes)
+        if (!(req.memoryTypeBits & (1u << r->type)) || c->region_offset % req.alignment)
             return VK_ERROR_INITIALIZATION_FAILED;
         if (!sparse) {
+            if (c->region_offset + req.size > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
             CHECK(vkBindBufferMemory(c->device, c->local_buffer, r->memory, c->region_offset));
             return VK_SUCCESS;
         }
-        // The arena's own memory holds the bytes before and after the range.
-        VkDeviceSize own = req.size - length, after = req.size - start - length;
+        VkDeviceSize shared = 0, end = 0;
+        for (uint32_t k = 0; k < c->region_count; ++k) {
+            VkDeviceSize start = c->region_ranges[2*k], length = c->region_ranges[2*k+1];
+            if (start < end || start % req.alignment || length % req.alignment || start + length > req.size)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            shared += length;
+            end = start + length;
+        }
+        if (c->region_offset + shared > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+        // The arena's own memory holds the bytes around the ranges, in order.
+        VkDeviceSize own = req.size - shared;
         CHECK(check_budget(c, r->type, own));
         VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize = own, .memoryTypeIndex = r->type};
         CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
-        VkSparseMemoryBind binds[3];
+        VkSparseMemoryBind *binds = calloc(2*c->region_count + 1, sizeof(*binds));
+        if (!binds) return VK_ERROR_OUT_OF_HOST_MEMORY;
         uint32_t n = 0;
-        if (start) binds[n++] = (VkSparseMemoryBind){.resourceOffset = 0, .size = start, .memory = c->local_memory};
-        binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = length, .memory = r->memory,
-                                          .memoryOffset = c->region_offset};
-        if (after) binds[n++] = (VkSparseMemoryBind){.resourceOffset = start + length, .size = after,
-                                                     .memory = c->local_memory, .memoryOffset = start};
+        VkDeviceSize at = 0, own_at = 0, region_at = c->region_offset;
+        for (uint32_t k = 0; k <= c->region_count; ++k) {
+            VkDeviceSize start = k < c->region_count ? c->region_ranges[2*k] : req.size;
+            if (start > at) {
+                binds[n++] = (VkSparseMemoryBind){.resourceOffset = at, .size = start - at, .memory = c->local_memory,
+                                                  .memoryOffset = own_at};
+                own_at += start - at;
+            }
+            if (k == c->region_count) break;
+            VkDeviceSize length = c->region_ranges[2*k+1];
+            binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = length, .memory = r->memory,
+                                              .memoryOffset = region_at};
+            region_at += length;
+            at = start + length;
+        }
         VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = n, .pBinds = binds};
         VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer};
         VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence;
-        CHECK(vkCreateFence(c->device, &fi, NULL, &fence));
-        rc = vkQueueBindSparse(c->queue, 1, &bind, fence);
-        if (rc == VK_SUCCESS) rc = vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
-        vkDestroyFence(c->device, fence, NULL);
+        rc = vkCreateFence(c->device, &fi, NULL, &fence);
+        if (rc == VK_SUCCESS) {
+            rc = vkQueueBindSparse(c->queue, 1, &bind, fence);
+            if (rc == VK_SUCCESS) rc = vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
+            vkDestroyFence(c->device, fence, NULL);
+        }
+        free(binds);
         return rc;
     }
     VkPhysicalDeviceMemoryProperties mem;
@@ -584,15 +609,19 @@ uint64_t citri_region_alignment(Compute *c) {
     return req.alignment;
 }
 
-/* Place the arena's bytes start...start+length (before its upload) in the
- * region at offset; start 0 and the arena's size place all of it. */
-int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, uint64_t start, uint64_t length) {
-    if (c->local_buffer || !r || r->device != c->device || !length || start + length > c->bytes)
-        return VK_ERROR_INITIALIZATION_FAILED;
+/* Place count ranges of the arena (byte start and length pairs, ascending
+ * and page-aligned) consecutively in the region from offset, before the
+ * upload; one range of the arena's whole size places all of it. */
+int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, const uint64_t *ranges, uint32_t count) {
+    if (c->local_buffer || c->region || !r || r->device != c->device || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t k = 0; k < count; ++k)
+        if (!ranges[2*k+1] || ranges[2*k] + ranges[2*k+1] > c->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+    c->region_ranges = malloc(2 * count * sizeof(*c->region_ranges));
+    if (!c->region_ranges) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    memcpy(c->region_ranges, ranges, 2 * count * sizeof(*c->region_ranges));
+    c->region_count = count;
     c->region = r;
     c->region_offset = offset;
-    c->region_start = start;
-    c->region_length = start == 0 && length == c->bytes ? c->bytes : length;
     return VK_SUCCESS;
 }
 

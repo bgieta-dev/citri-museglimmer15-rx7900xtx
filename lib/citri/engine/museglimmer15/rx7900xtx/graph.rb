@@ -67,18 +67,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     attr_reader :zero, :temporaries_base
 
-    # Words that another arena of the shared region overwrites (see
-    # SharedRegion): the state there is scratch that needs no saving.
-    attr_accessor :shared_span
+    # Words first...last that another arena of the shared region overwrites
+    # (see SharedRegion): the state there is scratch that needs no saving.
+    attr_accessor :shared_spans
 
     # The state ranges that snapshots save and restore.
     def state_ranges
-      return @zero unless @shared_span
-      first, last = @shared_span
+      return @zero unless @shared_spans
       @zero.reject do |offset, words|
-        inside = offset >= first && offset+words <= last
-        raise 'state straddles the shared span' if !inside && offset < last && offset+words > first
-        inside
+        @shared_spans.any? do |first, last|
+          inside = offset >= first && offset+words <= last
+          raise 'state straddles a shared span' if !inside && offset < last && offset+words > first
+          inside
+        end
       end
     end
 
