@@ -137,7 +137,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
        presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
   end
 
-  Prepared = Struct.new(:ids, :sampling, :conversation) do
+  # images: the request's image bytes by index (Images#ids), encoded only
+  # if prefill reaches them.
+  Prepared = Struct.new(:ids, :sampling, :conversation, :images) do
     def prompt_tokens = ids.size
   end
 
@@ -156,8 +158,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
     ids = request.chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
-    ids = with_images(ids, conversation.images) if request.chat
-    Prepared.new(ids, sampling, conversation)
+    ids, images = with_images(ids, conversation.images) if request.chat
+    Prepared.new(ids, sampling, conversation, images || {})
   end
 
   # A Muse Glimmer turn is a series of messages, each a header naming its
@@ -189,7 +191,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       output&.finish
       output = nil
     end
-    reason = catch(:stop) do
+    reason = with_images_of(prepared) { catch(:stop) do
       @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse, key: request.cache_key,
                       timings: timings) do |id|
         timings.record_token
@@ -220,7 +222,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       else
         'stop'
       end
-    end
+    end }
     [reason, @cache.cached_tokens]
   end
 
@@ -233,13 +235,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   end
 
   # Each <|patch|> of an image part becomes that image's tokens.
+  # Returns the IDs with each image's tokens in place of its marker, and the
+  # images' bytes by index. Images are only tokenized here; the prompt cache
+  # encodes those that prefill reaches.
   def with_images(ids, images)
-    return ids if images.empty?
+    return [ids, {}] if images.empty?
     raise ArgumentError, 'images need a server started with --mmproj' unless @images
     raise ArgumentError, 'image markers do not match the images' unless ids.count(@image_token) == images.size
-    # Encoding on the GPU may take the drafter's memory (MusePromptCache#make_room),
-    # so it waits for any generation to end.
-    expanded = SLOT.synchronize { images.map { |bytes| @images.ids(bytes) } }
-    ids.flat_map { |id| id == @image_token ? expanded.shift : id }
+    pending = {}
+    expanded = images.map do |bytes|
+      index, tokens = @images.ids(bytes)
+      pending[index] = bytes
+      tokens
+    end
+    [ids.flat_map { |id| id == @image_token ? expanded.shift : id }, pending]
+  end
+
+  def with_images_of(prepared, &generation)
+    return yield unless @images
+    @images.with(prepared.images, &generation)
   end
 end

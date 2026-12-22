@@ -127,7 +127,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
-    def begin_prompt = @drafter&.flush_injection
+    def begin_prompt
+      @drafter&.flush_injection
+      @encode_images = !!@images
+    end
 
     def release_device
       @lifetime&.close
@@ -221,6 +224,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The drafter needs the features of the last positions of its window.
     def prefill_segment(ids, pos, stop, timings)
+      # The images prefill will reach, encoded before it starts, since the
+      # encoder may take the drafter's memory (make_room). Encoding is
+      # neither prefill nor decode.
+      if @encode_images
+        @encode_images = false
+        excluded(timings) { @images.encode(ids, pos) }
+      end
       restore_text(timings)
       return prefill_shared(ids, pos, stop, timings) if @share_drafter
       window = self.window
