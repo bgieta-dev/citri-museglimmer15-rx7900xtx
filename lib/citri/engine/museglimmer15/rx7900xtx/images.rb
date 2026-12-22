@@ -9,14 +9,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # reaches them. Each image token has a negative ID derived from the image's
   # SHA-256, so the same image has the same IDs in every request (and across
   # restarts), different images do not share them, and prompt reuse compares
-  # images by content. The model sees <|image_pad|> in their place.
+  # images by content. Where the model reads token embeddings, it gets the
+  # image's rows instead, and the penalty history sees <|patch|>.
   #
   # Nothing here keeps embeddings between requests: the session's K/V does.
   # A request's image bytes are given to with while it generates, and its
   # embeddings are dropped when it ends; the table keeps only each image's
   # token positions (about 12 KB for 1,024 tokens), for the rotary positions.
   class Images
-    TOKEN = 248056 # <|image_pad|>
     SPAN = 1 << 16 # the most tokens one image may have
     # Bits of the digest in an image's index: IDs stay within 64 bits.
     INDEX_BITS = 46
@@ -24,9 +24,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # come back with the same IDs when a request sends them again.
     POSITIONS_KEPT = 1024
     Image = Struct.new(:index, :positions, :n_pos, :count, :embeddings)
-
-    def self.image?(id) = id.negative?
-    def self.plain(ids) = ids.map { |id| id.negative? ? TOKEN : id }
 
     # The GPU memory the encoder takes beside its weights (the file): the
     # buffers for the largest image (1,024 tokens) and the Vulkan context,
