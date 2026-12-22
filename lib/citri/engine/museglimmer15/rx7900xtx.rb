@@ -11,7 +11,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def self.valid_options
     {
       '-m, --model SPEC' => "#{Models::DEFAULT} or unsloth:UD-QUANT (#{Models::UNSLOTH_QUANTS.join(', ')}), downloaded from the Hugging Face Hub, or a local GGUF (default #{Models::DEFAULT})",
-      '--context-size N' => 'Context capacity in tokens (default 262144)',
+      '--context-size N' => 'Context capacity in tokens (default 262144, or less to fit in GPU memory)',
       '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
       '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
       '--disable-draft' => 'Decode without a drafter',
@@ -38,11 +38,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   # Options arrive as strings from the command line; Ruby callers may pass
   # numbers and symbols.
-  def initialize(model: Models::DEFAULT, context_size: 262_144, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
+  # share_drafter: true makes the drafter share GPU memory with prefill even
+  # when everything fits (for tests).
+  def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
                  share_drafter: false)
-    @context_size = integer('context-size', context_size)
+    explicit = !context_size.nil?
+    @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
     model, draft, mmproj = Models.resolve(model, draft, vision, mmproj)
@@ -70,7 +73,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @model = GGUF.new(model)
     raise ArgumentError, 'expected a muse-glimmer checkpoint' unless @model.metadata['general.architecture'] == 'muse-glimmer'
     maximum = @model.metadata.fetch('muse-glimmer.context_length')
-    raise ArgumentError, "context size must be between 1 and #{maximum}" unless @context_size.between?(1, maximum)
+    raise ArgumentError, "context size must be between 1 and #{maximum}" if explicit && !@context_size.between?(1, maximum)
+    requested = explicit ? @context_size : [DEFAULT_CONTEXT, maximum].min
     @defaults = MuseSampling.new(model: @model, draft: draft, **@sampling_options)
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
@@ -80,11 +84,38 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
+    build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
+    @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
-                                 share_drafter: share_drafter)
+                                 share_drafter: build.share, build: build)
     @cache.allocate(@defaults)
   end
+
+  DEFAULT_CONTEXT = 262_144
+
+  # The graphs of the first request (MusePromptCache.plan), with a warning
+  # when the drafter shares GPU memory or the context is smaller than asked.
+  def plan_memory(draft, gpu_index, requested, explicit, share_drafter)
+    draft_model = GGUF.new(draft) if draft
+    sampling = @defaults.for_generation(@vocab, [])
+    available = Compute.vram_available(gpu_index)
+    build, how = MusePromptCache.plan(@model, draft_model, sampling, requested, explicit: explicit, available: available)
+    if share_drafter && !build.share
+      build = MusePromptCache.build(@model, draft_model, build.capacity, sampling, share: true)
+      how = :shared
+    end
+    case how
+    when :shared
+      warn "warning: the drafter shares GPU memory with prefill to fit a context of #{build.capacity} tokens; " \
+           'first tokens come about 0.2 s later'
+    when :reduced
+      warn "warning: the context is #{build.capacity} tokens, not #{requested}, to fit in GPU memory " \
+           "(#{available / 2**20} MiB free)#{'; the drafter shares GPU memory with prefill' if build.share}"
+    end
+    build
+  end
+  private :plan_memory
 
   def close
     @cache&.close

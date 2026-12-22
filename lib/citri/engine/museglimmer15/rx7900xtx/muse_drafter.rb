@@ -45,6 +45,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def lattice_bytes = PROPOSALS*LATTICE_WORDS*4
+    def window = meta('attention.sliding_window')
+
+    # The device memory of the target's feature rings (MuseVerifier ring:)
+    # for this drafter's window: one per tap.
+    def ring_bytes = LAYERS * window * @emb * 4
 
     # The mode that only injects committed rows (a backlog's runs before
     # the last): fc, the encoder norm and each layer's K/V, without the

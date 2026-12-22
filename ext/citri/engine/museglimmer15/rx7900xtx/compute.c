@@ -225,6 +225,15 @@ static VALUE r_free_region(VALUE self, VALUE value) {
     return Qnil;
 }
 
+static VALUE r_vram_available(VALUE self, VALUE index) {
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    uint64_t bytes;
+    int status = citri_vram_available(NIL_P(index) ? -1 : NUM2INT(index), &bytes, error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return ULL2NUM(bytes);
+}
+
 static VALUE r_region_alignment(VALUE self, VALUE ctx) {
     return ULL2NUM(citri_region_alignment(gpu(ctx)));
 }
@@ -450,6 +459,7 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "create_region", r_create_region, 2);
     rb_define_singleton_method(mod, "free_region", r_free_region, 1);
     rb_define_singleton_method(mod, "region_alignment", r_region_alignment, 1);
+    rb_define_singleton_method(mod, "vram_available", r_vram_available, 1);
     rb_define_singleton_method(mod, "place_in_region", r_place_in_region, 4);
     rb_define_singleton_method(mod, "side_create", r_side_create, 2);
     rb_define_singleton_method(mod, "side_copy", r_side_copy, 3);

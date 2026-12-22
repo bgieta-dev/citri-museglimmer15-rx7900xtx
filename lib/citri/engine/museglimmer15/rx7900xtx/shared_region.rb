@@ -13,6 +13,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The bytes that sharing saves, known once the first arena is placed.
     attr_reader :saved_bytes
 
+    # The sparse page that the estimate assumes (RADV's on RDNA3).
+    PAGE = 4096
+
+    # The device memory a shared region adds to the arenas' own, which then
+    # exclude the groups' shared ranges: the region less those ranges.
+    def self.extra_bytes(verifiers, drafter, page = PAGE)
+      shared = verifiers.sum { |g| shared_ranges(g, page).sum(&:last) }
+      [shared, (drafter.arena_bytes+page-1)/page*page].max - shared
+    end
+
+    # A group's byte ranges in the region: its prefill ranges, page-aligned.
+    def self.shared_ranges(graph, page)
+      graph.prefill_ranges.filter_map do |first, last|
+        start, stop = (first*4+page-1)/page*page, last*4/page*page
+        [start, stop-start] if stop > start
+      end
+    end
+
     def initialize(verifiers, drafter)
       @verifiers, @drafter = verifiers, drafter
       verifiers.each(&:check_prefill_ranges)
@@ -45,10 +63,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @placements = {}
       at = 0
       @verifiers.each do |g|
-        ranges = g.prefill_ranges.filter_map do |first, last|
-          start, stop = (first*4+page-1)/page*page, last*4/page*page
-          [start, stop-start] if stop > start
-        end
+        ranges = self.class.shared_ranges(g, page)
         next if ranges.empty?
         g.shared_spans = g.prefill_ranges
         @placements[g] = [at, ranges]
