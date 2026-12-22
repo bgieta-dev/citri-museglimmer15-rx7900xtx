@@ -11,6 +11,8 @@ Throughput in tokens/s with the frozen 65,024-token prompts (59,253 Muse Glimmer
 
 [Benchmarks](benchmark-muse-glimmer.md#stratas-frozen-prompts) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
 
+Contexts of up to 1,048,576 tokens are supported on the RX 7900 XTX (24 GB), and up to 262,144 tokens on the RX 7900 XT (20 GB).
+
 This repository is the `MuseGlimmer15/RX7900XTX` engine of Citri. The `citri` command, its OpenAI-compatible server and the chat UI come from the [citri core repository](https://github.com/kazuho/citri).
 
 ## Install Using Gem
