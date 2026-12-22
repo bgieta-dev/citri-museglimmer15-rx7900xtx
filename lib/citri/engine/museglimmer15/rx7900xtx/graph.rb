@@ -11,13 +11,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     attr_writer :storage_bytes
     protected attr_reader :weights
 
-    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
+    # split_temporaries: decode and verification (up to SPLIT_ROWS rows) get
+    # their own placement of the batch-local temporaries, so that the
+    # batch-wide one (prefill_temporaries) only serves the prefill schedule.
+    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0,
+                   split_temporaries: false)
       @model = model
+      @split_temporaries = split_temporaries
       @owner, @region_start = owner, start
       @words = start
       @batch = batch
       @strides = {}
       @temporary = {}
+      @temporary_rows = {}
       @next_temporary = TEMP_BASE
       @partial_slots = {}
       @matrix_partials = {}
@@ -305,6 +311,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if @batch >= 64
         offset = @next_temporary
         @temporary[offset] = words * rows
+        @temporary_rows[offset] = rows
         @next_temporary += words * rows
         raise RangeError, 'temporary layout exceeds uint32' if @next_temporary >= 2**32
       else

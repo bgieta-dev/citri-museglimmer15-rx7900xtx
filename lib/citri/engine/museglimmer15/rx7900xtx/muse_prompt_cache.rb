@@ -51,7 +51,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       batch = MuseGlimmer::RING_SLACK
       graphs = drafter_graph = @region = nil
       if @share_drafter
-        graphs = MuseVerifierGraph.groups(@model, @capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
+        graphs = MuseVerifierGraph.groups(@model, @capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling,
+                                          split_temporaries: true)
         drafter_graph = MuseDrafter.new(@draft_model, @model, @capacity, sources: graphs.filter_map(&:tap))
         @region = SharedRegion.new(graphs, drafter_graph)
       end

@@ -15,10 +15,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
 
-    def self.groups(model, capacity, taps:, batch:, candidates:, sampling:)
+    def self.groups(model, capacity, taps:, batch:, candidates:, sampling:, split_temporaries: false)
       count = model.metadata.fetch('muse-glimmer.block_count')
       graphs = (0...count).step(LAYERS_PER_GROUP).map do |first|
-        new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps)
+        new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps,
+            split_temporaries: split_temporaries)
       end
       graphs << new(model, [], capacity, batch: 8, logits: true, greedy: false, candidates: candidates, sampling: sampling)
     end
