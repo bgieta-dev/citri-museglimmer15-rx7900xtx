@@ -85,15 +85,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def ids(bytes)
       index = Digest::SHA256.digest(bytes).unpack1('Q>') >> (64-INDEX_BITS)
       image = @lock.synchronize do
-        @by_index.delete(index) || begin
+        # Most recently used last, so that the oldest go first.
+        known = @by_index.delete(index) || begin
           positions, n_pos = Vision.tokenize(@cpu, bytes)
           count = positions.bytesize / 12
           raise ArgumentError, 'image has too many tokens' if count >= SPAN
           Image.new(index, positions.unpack('L*').each_slice(3).to_a, n_pos, count)
-        end.tap do |known|
-          @by_index[index] = known
-          @by_index.delete(@by_index.first.first) while @by_index.size > POSITIONS_KEPT
         end
+        @by_index[index] = known
+        @by_index.delete(@by_index.first.first) while @by_index.size > POSITIONS_KEPT
+        known
       end
       [index, Array.new(image.count) { |i| -(1 + index*SPAN + i) }]
     end
