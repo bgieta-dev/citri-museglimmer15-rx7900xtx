@@ -15,12 +15,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
 
-    def self.groups(model, capacity, taps:, batch:, candidates:, sampling:)
+    def self.groups(model, capacity, taps:, batch:, candidates:, sampling:, split_temporaries: false)
+      body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries) +
+        [head(model, capacity, candidates: candidates, sampling: sampling)]
+    end
+
+    # The layer groups, which do not depend on the sampling settings.
+    def self.body(model, capacity, taps:, batch:, split_temporaries: false)
       count = model.metadata.fetch('muse-glimmer.block_count')
-      graphs = (0...count).step(LAYERS_PER_GROUP).map do |first|
-        new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps)
+      (0...count).step(LAYERS_PER_GROUP).map do |first|
+        new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps,
+            split_temporaries: split_temporaries)
       end
-      graphs << new(model, [], capacity, batch: 8, logits: true, greedy: false, candidates: candidates, sampling: sampling)
+    end
+
+    # The output head for the sampling settings: candidates top-k pairs and
+    # the penalties.
+    def self.head(model, capacity, candidates:, sampling:)
+      new(model, [], capacity, batch: 8, logits: true, greedy: false, candidates: candidates, sampling: sampling)
     end
 
     def initialize(model, layers, capacity, taps: [], **kwargs)
@@ -43,9 +55,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @tap = resolve.call(@tap) if @tap
     end
 
+    # The prefill schedule's own workspace and parameters (words first...last),
+    # which nothing else reads: the shared region's range in this arena.
+    attr_reader :prefill_span
+
     def build_prompt_schedule
       widest = @batch
       super
+      @prefill_span = @last_prompt_span
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
       @verify = {}
       WIDTH_MODES.each_key do |width|
@@ -56,6 +73,29 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @batch = widest
       @prompt_base, @prompt_params, @prompt_dispatches = main
     end
+
+    # What only the prefill schedule reads, as words first...last: its span
+    # and, with split temporaries, the batch-wide temporaries.
+    def prefill_ranges = [@prefill_span, prefill_temporaries].compact
+
+    # Raises unless only the prefill schedule reads prefill_ranges: the
+    # decode step's dispatches and the verification schedules must not.
+    def check_prefill_ranges
+      ranges = prefill_ranges
+      words = @dispatches.flat_map { |_, _, args| args } +
+              @verify.each_value.flat_map { |_, data, ops| data.unpack('L*') + ops.flat_map { |op| op[1].unpack('L*') } }
+      word = words.find { |w| ranges.any? { |first, last| w >= first && w < last } }
+      raise format('decoding reads the prefill workspace (word %d of %p)', word, ranges) if word
+    end
+
+    # The byte ranges of the span to restore before prefilling: the prefill
+    # parameters and the buffers that start zeroed.
+    def prefill_image_ranges
+      first, last = @prefill_span
+      zero = @zero.select { |offset, words| offset >= first && offset+words <= last }
+      [[@prompt_base*4, @prompt_params.bytesize]] + zero.map { |offset, words| [offset*4, words*4] }
+    end
+    public :prefill_span, :prefill_ranges, :check_prefill_ranges, :prefill_image_ranges
 
     def relocate_extra_schedules(resolve)
       super
@@ -97,18 +137,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @images, @image_token = images, token
     end
 
-    def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil, lifetime: nil)
-      graphs = MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
+    # graphs: MuseVerifierGraph.groups, when the caller built them (for a
+    # SharedRegion, region:). ring: positions of the feature ring that keeps
+    # the taps' rows for a later injection (see ring_store).
+    def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil, lifetime: nil, graphs: nil,
+                  region: nil, ring: nil)
+      graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
       lifetime&.defer { rows.close }
       bind = lambda do |active, device|
         if active.size == graphs.size
-          yield new(active, rows, model, candidates, sampling, batch, device, capacity, track: !!lifetime)
+          yield new(active, rows, model, candidates, sampling, batch, device, capacity, track: !!lifetime, ring: ring)
         else
           graph = graphs.fetch(active.size)
           previous = [active.last[1], active.last[0].output] unless active.empty?
           graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: graph == graphs.last,
-                    lifetime: lifetime) do |ctx, arena, name|
+                    lifetime: lifetime, region: region) do |ctx, arena, name|
             bind.call(active + [[graph, ctx, arena]], name)
           end
         end
@@ -118,19 +162,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows&.close unless lifetime
     end
 
-    def initialize(active, rows, model, candidates, sampling, batch, device, capacity, track: false)
+    def initialize(active, rows, model, candidates, sampling, batch, device, capacity, track: false, ring: nil)
       @active, @rows, @candidates, @batch, @device = active, rows, candidates, batch, device
       @width = model.metadata.fetch('muse-glimmer.embedding_length')
       @capacity = capacity
       @chain = active.map { |_, ctx, _| ctx }
       @taps = active.filter_map { |g, ctx, _| [ctx, g.tap] if g.tap }
       raise 'expected five feature taps or none' unless @taps.empty? || @taps.size == 5
+      @ring = ring
+      @taps.each { |ctx, _| Compute.check(Compute.side_create(ctx, ring*@width*4)) } if ring
       @history = [] if sampling&.penalties?
       @tokens = [] if track
       @position = 0
     end
 
-    def state_bytes = @active[0...-1].sum { |g, _, _| g.zero.sum { |_, words| words*4 } }
+    def state_bytes = @active[0...-1].sum { |g, _, _| g.state_ranges.sum { |_, words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g, _, _| g.kv_bytes(tokens) }
 
     def transfer_kv(tokens, kv, stored_tokens = nil)
@@ -142,7 +188,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # position, as [states, nil] for the prompt cache.
     def snapshot
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
-      [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.zero) }, nil]
+      [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.state_ranges) }, nil]
     end
 
     # Back to `position`, whose snapshot holds the rings there (nil resets
@@ -153,7 +199,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       states, = snapshot
       reader = states&.each
       @active[0...-1].each do |g, _, arena|
-        Compute.write_state(arena, g.zero, reader && Array.new(g.zero.size) { reader.next })
+        ranges = g.state_ranges
+        Compute.write_state(arena, ranges, reader && Array.new(ranges.size) { reader.next })
       end
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::LOAD_STATE))
       @tokens.slice!(position..)
@@ -192,6 +239,26 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
+    # Before prefilling after the drafter used the shared region: the
+    # groups' prefill parameters and zeroed buffers.
+    def restore_prefill_images
+      @active.each { |g, ctx, _| Compute.check(Compute.restore_image(ctx)) if g.shared_spans }
+    end
+
+    # Rows row...row+count of the last run (positions position...) into the
+    # feature ring, at each position modulo its size.
+    def ring_store(position, row, count) = ring_copy(position, count, true) { |i| row+i }
+
+    # The ring's positions position...position+count into rows 0...count of
+    # the taps, where the drafter gathers them (count at most the batch).
+    def ring_load(position, count)
+      raise RangeError, 'more rows than a run holds' if count > @batch
+      ring_copy(position, count, false) { |i| i }
+    end
+
+    # The first group's context, on the device all the groups share.
+    def context = @chain.first
+
     # The five tap groups' contexts and the word offsets of their feature
     # rows (row i of the last run at offset+i*width), in tap order.
     def tap_sources = @taps
@@ -229,6 +296,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
+
+    def ring_copy(position, count, to_ring)
+      raise RangeError, 'more positions than the ring holds' if count > @ring
+      row_bytes = @width*4
+      pieces = []
+      i = 0
+      while i < count
+        slot = (position+i) % @ring
+        n = [count-i, @ring-slot].min
+        pieces << [yield(i), slot, n]
+        i += n
+      end
+      @taps.each do |ctx, tap|
+        triples = pieces.flat_map { |row, slot, n| [(tap*4)+row*row_bytes, slot*row_bytes, n*row_bytes] }
+        Compute.check(Compute.side_copy(ctx, triples.pack('Q*'), to_ring))
+      end
+    end
 
     def forward(ids, mode, head, pad: ids.size)
       graph, _, arena = @active.first

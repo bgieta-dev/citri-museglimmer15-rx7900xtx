@@ -196,6 +196,91 @@ static VALUE r_upload_region(VALUE self, VALUE ctx, VALUE owner, VALUE offset) {
     return submit(&s);
 }
 
+/* A shared region, freed explicitly (Compute.free_region) before its device:
+ * garbage collection could otherwise run after the device is gone. */
+typedef struct { CitriRegion *region; } Region;
+static const rb_data_type_t region_type = {"Citri::Compute::Region", {NULL, RUBY_TYPED_DEFAULT_FREE}, NULL, NULL, RUBY_TYPED_FREE_IMMEDIATELY};
+static VALUE region_class;
+
+static CitriRegion *region_of(VALUE value) {
+    Region *r;
+    TypedData_Get_Struct(value, Region, &region_type, r);
+    if (!r->region) rb_raise(rb_eIOError, "region is freed");
+    return r->region;
+}
+
+static VALUE r_create_region(VALUE self, VALUE ctx, VALUE bytes) {
+    Region *r;
+    VALUE result = TypedData_Make_Struct(region_class, Region, &region_type, r);
+    int status = citri_region_create(gpu(ctx), NUM2ULL(bytes), &r->region);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return result;
+}
+
+static VALUE r_free_region(VALUE self, VALUE value) {
+    Region *r;
+    TypedData_Get_Struct(value, Region, &region_type, r);
+    citri_region_free(r->region);
+    r->region = NULL;
+    return Qnil;
+}
+
+static VALUE r_vram_available(VALUE self, VALUE index) {
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    uint64_t bytes;
+    int status = citri_vram_available(NIL_P(index) ? -1 : NUM2INT(index), &bytes, error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return ULL2NUM(bytes);
+}
+
+static VALUE r_release_region(VALUE self, VALUE region) {
+    return INT2NUM(citri_region_release(region_of(region)));
+}
+
+static VALUE r_acquire_region(VALUE self, VALUE region) {
+    return INT2NUM(citri_region_acquire(region_of(region)));
+}
+
+static VALUE r_pci_address(VALUE self, VALUE ctx) {
+    char address[16];
+    return citri_pci_address(gpu(ctx), address) ? Qnil : rb_str_new_cstr(address);
+}
+
+static VALUE r_region_alignment(VALUE self, VALUE ctx) {
+    return ULL2NUM(citri_region_alignment(gpu(ctx)));
+}
+
+static VALUE r_place_in_region(VALUE self, VALUE ctx, VALUE region, VALUE offset, VALUE ranges) {
+    Check_Type(ranges, T_STRING);
+    long pairs = RSTRING_LEN(ranges) / 16;
+    if (!pairs || pairs * 16 != RSTRING_LEN(ranges)) rb_raise(rb_eArgError, "expected start and length pairs");
+    return INT2NUM(citri_place_in_region(gpu(ctx), region_of(region), NUM2ULL(offset), (const uint64_t *)RSTRING_PTR(ranges),
+                                         (uint32_t)pairs));
+}
+
+static VALUE r_side_create(VALUE self, VALUE ctx, VALUE bytes) {
+    return INT2NUM(citri_side_create(gpu(ctx), NUM2ULL(bytes)));
+}
+
+static VALUE r_side_copy(VALUE self, VALUE ctx, VALUE triples, VALUE to_side) {
+    Check_Type(triples, T_STRING);
+    long n = RSTRING_LEN(triples) / 24;
+    if (n * 24 != RSTRING_LEN(triples)) rb_raise(rb_eArgError, "expected offset, offset and length triples");
+    return INT2NUM(citri_side_copy(gpu(ctx), (const uint64_t *)RSTRING_PTR(triples), (uint32_t)n, RTEST(to_side)));
+}
+
+static VALUE r_keep_image(VALUE self, VALUE ctx, VALUE ranges) {
+    Check_Type(ranges, T_STRING);
+    long pairs = RSTRING_LEN(ranges) / 16;
+    if (pairs * 16 != RSTRING_LEN(ranges)) rb_raise(rb_eArgError, "expected offset and length pairs");
+    return INT2NUM(citri_keep_image(gpu(ctx), (const uint64_t *)RSTRING_PTR(ranges), (uint32_t)pairs));
+}
+
+static VALUE r_restore_image(VALUE self, VALUE ctx) {
+    return INT2NUM(citri_restore_image(gpu(ctx)));
+}
+
 static VALUE r_upload(VALUE self, VALUE ctx) {
     Submission s = {.kind = SUBMIT_UPLOAD, .c = gpu(ctx)};
     return submit(&s);
@@ -382,6 +467,20 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
+    region_class = rb_define_class_under(mod, "Region", rb_cObject);
+    rb_undef_alloc_func(region_class);
+    rb_define_singleton_method(mod, "create_region", r_create_region, 2);
+    rb_define_singleton_method(mod, "free_region", r_free_region, 1);
+    rb_define_singleton_method(mod, "region_alignment", r_region_alignment, 1);
+    rb_define_singleton_method(mod, "vram_available", r_vram_available, 1);
+    rb_define_singleton_method(mod, "release_region", r_release_region, 1);
+    rb_define_singleton_method(mod, "acquire_region", r_acquire_region, 1);
+    rb_define_singleton_method(mod, "pci_address", r_pci_address, 1);
+    rb_define_singleton_method(mod, "place_in_region", r_place_in_region, 4);
+    rb_define_singleton_method(mod, "side_create", r_side_create, 2);
+    rb_define_singleton_method(mod, "side_copy", r_side_copy, 3);
+    rb_define_singleton_method(mod, "keep_image", r_keep_image, 2);
+    rb_define_singleton_method(mod, "restore_image", r_restore_image, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);

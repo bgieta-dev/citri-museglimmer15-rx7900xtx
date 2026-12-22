@@ -54,6 +54,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # differently from the generic ops, which placement also has to respect.
       @placement_schedules << ["prompt #{@batch}#{' verify' if @saving_prefix}", sequence] unless sequence.equal?(@dispatches)
       ops = sequence.each
+      first = @words
       prepare_prompt_workspace
       @words = (@words + 15) & ~15
       @prompt_base = @words
@@ -85,6 +86,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
       end
       reserve(@prompt_params.bytesize / 4)
+      # This schedule's workspace and parameters, as words first...last.
+      @last_prompt_span = [first, @words]
     end
 
     def schedule_prompt_attention(groups, args, heads, merge)
@@ -262,13 +265,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # two temporaries share memory only if their lifetimes are disjoint there
     # and in each of OTHERS, the lifetimes in the sequences that run instead.
     # Without OTHERS, this is the interval packing of the generic lifetimes.
-    def pack_temporaries(spans, base, others = [])
+    def pack_temporaries(spans, base, others = [], sizes = @temporary)
       locations = {}
       stop = base
       placed = []
       overlap = ->(x, y) { x && y && x.first <= y.last && y.first <= x.last }
       spans.sort_by { |_,r| r.first }.each do |addr,(first,last)|
-        size = @temporary.fetch(addr)
+        size = sizes.fetch(addr)
         live = placed.select do |_,_,other|
           spans.fetch(other).last >= first || others.any? { |o| overlap.(o[addr], o[other]) }
         end
@@ -294,28 +297,50 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       spans = lifetimes(@dispatches, owner)
       others = (@placement_schedules + extra_placement_schedules).map { |label, ops| [label, lifetimes(ops, owner)] }
       locations = {}
+      @temporaries_base = @words
       pinned_temporaries.uniq.each do |addr|
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
       end
       base = @words
       movable = spans.reject { |addr,_| locations.key?(addr) }
+      pinned = locations.dup
       placements,stop = pack_temporaries(movable,base,others.map(&:last))
       locations.merge!(placements)
       @temporary_conflicts = placement_conflicts([['generic', spans], *others], locations) if Graph.check_temporaries
       @words = stop
-      resolve = lambda do |word|
-        addr = owner.call(word)
-        next word unless addr
-        locations.fetch(addr) + word-addr
+      resolver = lambda do |table|
+        lambda do |word|
+          addr = owner.call(word)
+          next word unless addr
+          table.fetch(addr) + word-addr
+        end
       end
-      @resolve = resolve
+      resolve = resolver.call(locations)
+      # Decode and verification read rows 0...SPLIT_ROWS of each temporary;
+      # the same packing at that height places their own copy after it.
+      decode = resolve
+      if @split_temporaries
+        @prefill_temporaries = [base, stop]
+        sizes = @temporary.to_h do |addr, words|
+          rows = @temporary_rows.fetch(addr)
+          [addr, rows == @batch ? words/rows*SPLIT_ROWS : words]
+        end
+        small, @words = pack_temporaries(movable, stop, others.map(&:last), sizes)
+        decode = resolver.call(pinned.merge(small))
+      end
+      @resolve = decode
       @position,@input,@output = [@position,@input,@output].map(&resolve)
       relocate_extra_inputs(resolve)
       @checkpoints.transform_values!(&resolve)
-      @dispatches.each { |_,_,args| args.map!(&resolve) }
+      @dispatches.each { |_,_,args| args.map!(&decode) }
       @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       @prompt_params = @prompt_params.unpack('L*').map(&resolve).pack('L*')
-      relocate_extra_schedules(resolve)
+      relocate_extra_schedules(decode)
     end
+
+    SPLIT_ROWS = 8
+    # With split temporaries: the words of the batch-wide placement, which
+    # only the prefill schedule reads.
+    public attr_reader :prefill_temporaries
   end
 end

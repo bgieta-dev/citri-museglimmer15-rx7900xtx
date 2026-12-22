@@ -1,0 +1,64 @@
+#!/usr/bin/env ruby
+# Check shared regions: arena A keeps its tail in a region that arena B
+# occupies wholly, so B's upload overwrites A's tail, and restore_image brings
+# back the ranges A kept. Prints the region page and each step's outcome.
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
+vk = Citri::Engine::MuseGlimmer15::RX7900XTX::Compute
+shader = File.expand_path('../build/prepare.spv', __dir__)
+mib = 1 << 20
+failures = 0
+check = lambda do |label, ok|
+  puts "#{ok ? 'ok  ' : 'FAIL'} #{label}"
+  failures += 1 unless ok
+end
+vk.open(8 * mib, shader) do |a, arena_a|
+  page = vk.region_alignment(a)
+  puts "sparse page #{page} bytes"
+  abort 'sparse binding is unavailable' if page.zero?
+  # A's bytes 2 to 3 MiB and 4 to 7 MiB live in the region, one after the
+  # other; the rest is A's own.
+  region = vk.create_region(a, 4 * mib)
+  vk.check(vk.place_in_region(a, region, 0, [2 * mib, mib, 4 * mib, 3 * mib].pack('Q4')))
+  arena_a[0, 8 * mib] = 'A' * (8 * mib)
+  vk.check(vk.upload(a))
+  vk.check(vk.keep_image(a, [2 * mib, mib].pack('Q2')))
+  vk.check(vk.side_create(a, mib))
+  # The output copies the whole arena back into the mapped one.
+  vk.output(a, 0, 8 * mib)
+  vk.check(vk.finish(a))
+  vk.check(vk.run(a))
+  check.call('A reads its own ranges after upload', arena_a[0, 8 * mib] == 'A' * (8 * mib))
+  vk.open(4 * mib, shader, parent: a) do |b, arena_b|
+    vk.check(vk.place_in_region(b, region, 0, [0, 4 * mib].pack('Q2')))
+    arena_b[0, mib] = 'B' * mib
+    arena_b[mib, 3 * mib] = 'C' * (3 * mib)
+    vk.check(vk.upload(b))
+    vk.check(vk.finish(b))
+    vk.check(vk.run(a))
+    check.call("A's ranges show B's upload in order (the region aliases)",
+               arena_a[2 * mib, mib] == 'B' * mib && arena_a[4 * mib, 3 * mib] == 'C' * (3 * mib))
+    check.call("A's own bytes around and between the ranges are untouched",
+               arena_a[0, 2 * mib] == 'A' * (2 * mib) && arena_a[3 * mib, mib] == 'A' * mib && arena_a[7 * mib, mib] == 'A' * mib)
+    vk.check(vk.restore_image(a))
+    vk.check(vk.run(a))
+    check.call('restore_image brings back the kept range', arena_a[2 * mib, mib] == 'A' * mib)
+    check.call('the other range keeps what B wrote', arena_a[4 * mib, 3 * mib] == 'C' * (3 * mib))
+    # The side buffer: A's first megabyte out, and back over the second range.
+    vk.check(vk.side_copy(a, [0, 0, mib].pack('Q3'), true))
+    vk.check(vk.side_copy(a, [4 * mib, 0, mib].pack('Q3'), false))
+    vk.check(vk.run(a))
+    check.call('side copies move bytes within the arena', arena_a[4 * mib, mib] == 'A' * mib)
+    # The region's memory freed and replaced: the binding holds, and the
+    # contents come back from A's image.
+    vk.check(vk.release_region(region))
+    vk.check(vk.acquire_region(region))
+    vk.check(vk.restore_image(a))
+    vk.check(vk.run(a))
+    check.call('after release and acquire, restore_image brings back the kept range', arena_a[2 * mib, mib] == 'A' * mib)
+    check.call("A's own bytes survive the release",
+               arena_a[0, 2 * mib] == 'A' * (2 * mib) && arena_a[3 * mib, mib] == 'A' * mib)
+    puts "PCI address #{vk.pci_address(a)}"
+  end
+  vk.free_region(region)
+end
+exit(failures.zero? ? 0 : 1)

@@ -2,6 +2,7 @@ require_relative 'base'
 require 'digest'
 require 'etc'
 require_relative 'native'
+require_relative 'gguf'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Images encoded with the model's mmproj. In a prompt, each image token has
@@ -15,12 +16,53 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def self.image?(id) = id.negative?
     def self.plain(ids) = ids.map { |id| id.negative? ? TOKEN : id }
 
-    def initialize(mmproj, vocab, width, threads: Etc.nprocessors, budget: 1024**3)
-      @handle = Vision.native_open(mmproj, vocab, width, threads)
+    # The GPU memory the encoder takes beside its weights (the file), with
+    # some room: buffers for the largest image (1,024 tokens), measured at
+    # 329 MiB with the pinned llama.cpp, and 9 MiB more for the weights.
+    GPU_EXTRA = 400 * 2**20
+    # The projector shape that GPU_EXTRA was measured for.
+    GPU_SHAPE = {'projector_type' => 'muse-glimmer-1.5', 'image_size' => 896, 'patch_size' => 14,
+                 'spatial_merge_size' => 2, 'embedding_length' => 1536}.freeze
+
+    # The GPU memory that encoding mmproj takes there, or nil if its shape is
+    # not the one measured (it then encodes on the CPU).
+    def self.gpu_bytes(mmproj)
+      meta = GGUF.new(mmproj).metadata
+      return unless GPU_SHAPE.all? { |key, value| meta["clip.vision.#{key}"] == value }
+      File.size(mmproj) + GPU_EXTRA
+    end
+
+    # gpu: encode on a GPU if the projector's shape allows (see gpu_bytes).
+    # The encoder then opens there when an image first needs it, after
+    # gate.call(gpu_bytes) makes room or raises, and close_gpu closes it.
+    # Until gpu_address is set, and on the CPU, it opens now.
+    attr_reader :gpu_bytes
+    attr_accessor :gate
+
+    def initialize(mmproj, vocab, width, threads: Etc.nprocessors, budget: 1024**3, gpu: false)
+      @mmproj, @vocab, @threads = mmproj, vocab, threads
+      @gpu_bytes = self.class.gpu_bytes(mmproj) if gpu
+      @handle = Vision.native_open(mmproj, vocab, width, threads, nil) unless @gpu_bytes
       @width, @budget = width, budget
       @by_digest, @by_index = {}, {}
       @next = 0
       @lock = Mutex.new
+    end
+
+    def gpu? = !!@gpu_bytes
+
+    # The PCI address of the GPU to encode on.
+    attr_writer :gpu_address
+
+    # Whether the encoder is open on the GPU.
+    def gpu_open? = !!(@gpu_bytes && @handle)
+
+    # Closes the encoder on the GPU (true if it was open).
+    def close_gpu
+      return false unless gpu_open?
+      Vision.close(@handle)
+      @handle = nil
+      true
     end
 
     def close
@@ -33,6 +75,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       image = @lock.synchronize do
         digest = Digest::SHA256.digest(bytes)
         @by_digest[digest] ||= begin
+          open_encoder
           embeddings, positions, n_pos, = Vision.encode(@handle, bytes)
           count = embeddings.bytesize / (@width*4)
           raise ArgumentError, 'image has too many tokens' if count >= SPAN
@@ -59,6 +102,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     private
+
+    def open_encoder
+      return if @handle
+      raise 'the GPU to encode images on is not known yet' unless @gpu_address
+      @gate&.call(@gpu_bytes)
+      @handle = Vision.native_open(@mmproj, @vocab, @width, @threads, @gpu_address)
+    end
 
     def evict
       while @by_index.size > 1 && @by_index.sum { |_,image| image.embeddings.bytesize } > @budget
