@@ -376,14 +376,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # that enough workgroups share the work; shorter ones pad to 16 rows.
     FULL_SPLIT = 8192
     SHORT_SPLITS = 32
+    # A full cache longer than FULL_SPLITS fixed splits (262,144 positions)
+    # splits the positions a batch has written instead, as short batches do:
+    # fixed splits there would mostly be empty, and their partials would
+    # leave room for fewer prompt rows per pass.
+    FULL_SPLITS = 32
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
+    def written_splits?(args) = args[10].zero? && @batch > 16 && matrix_prompt_attention? &&
+                                (@capacity + FULL_SPLIT - 1) / FULL_SPLIT > FULL_SPLITS
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
       return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch <= 16
       return args[10] unless args[10].zero?
       matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
     end
-    def prompt_tiles(args) = ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
+    def prompt_tiles(args)
+      return FULL_SPLITS if written_splits?(args)
+      ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
+    end
     def prompt_partial_stride(args) = args[6] * args[7] * prompt_tiles(args) * (args[5] + 2)
 
     # The prompt rows whose attention partials one buffer holds at a time.
@@ -451,8 +461,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         kernel = prompt_kernel(@batch <= 16 ? "#{kernel}_short" : kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
-        if @batch <= 16
-          # Short batches size their splits from the batch's last position.
+        if @batch <= 16 || written_splits?(args)
+          # Short batches, and long full caches, size their splits from the
+          # batch's last position.
           split = 0
           collect[7], collect[11], collect[12], collect[13] = 1, 1, pos+@batch-1, ring
         end
