@@ -54,6 +54,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # differently from the generic ops, which placement also has to respect.
       @placement_schedules << ["prompt #{@batch}#{' verify' if @saving_prefix}", sequence] unless sequence.equal?(@dispatches)
       ops = sequence.each
+      first = @words
       prepare_prompt_workspace
       @words = (@words + 15) & ~15
       @prompt_base = @words
@@ -85,6 +86,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
       end
       reserve(@prompt_params.bytesize / 4)
+      # This schedule's workspace and parameters, as words first...last.
+      @last_prompt_span = [first, @words]
     end
 
     def schedule_prompt_attention(groups, args, heads, merge)
@@ -294,6 +297,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       spans = lifetimes(@dispatches, owner)
       others = (@placement_schedules + extra_placement_schedules).map { |label, ops| [label, lifetimes(ops, owner)] }
       locations = {}
+      @temporaries_base = @words
       pinned_temporaries.uniq.each do |addr|
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
       end

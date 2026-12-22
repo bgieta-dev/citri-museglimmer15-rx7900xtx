@@ -10,7 +10,7 @@
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
 /* Device memory that several arenas use in turn (the residency design's
- * shared region): one arena wholly, or the tail of others from an offset.
+ * shared region): one arena wholly, or a page-aligned range of others.
  * Their contents alias, so a user restores what it needs before running. */
 struct CitriRegion {
     VkDevice device;
@@ -34,12 +34,16 @@ struct Compute {
     int owns_workspace, borrows_local;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
-    /* With a region, the arena from region_split on (all of it when 0) lives
-     * in the region at region_offset. image keeps host copies of ranges to
-     * restore after another user of the region overwrote them. */
+    /* With a region, the arena's bytes region_start... (region_length of
+     * them; all of the arena when it is the whole size) live in the region
+     * at region_offset. image keeps host copies of ranges to restore after
+     * another user of the region overwrote them. side is a device buffer of
+     * the arena's own (the verifier's feature ring). */
     CitriRegion *region;
-    VkDeviceSize region_offset;
-    uint32_t region_split, image_count;
+    VkDeviceSize region_offset, region_start, region_length;
+    uint32_t image_count;
+    VkBuffer side;
+    VkDeviceMemory side_memory;
     VkBuffer image_buffer;
     VkDeviceMemory image_memory;
     VkBufferCopy *image_copies;
@@ -82,6 +86,8 @@ void citri_free(Compute *c) {
         if (!c->borrows_local) vkDestroyBuffer(c->device, c->local_buffer, NULL);
         vkFreeMemory(c->device, c->local_memory, NULL);
         vkDestroyBuffer(c->device, c->image_buffer, NULL);
+        vkDestroyBuffer(c->device, c->side, NULL);
+        vkFreeMemory(c->device, c->side_memory, NULL);
         vkFreeMemory(c->device, c->image_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
@@ -467,7 +473,8 @@ static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    if (c->region && c->region_split)
+    int sparse = c->region && c->region_length < c->bytes;
+    if (sparse)
         bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->local_buffer));
@@ -475,21 +482,28 @@ static int allocate_local(Compute *c) {
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
     if (c->region) {
         CitriRegion *r = c->region;
-        VkDeviceSize split = c->region_split, shared = req.size - split;
-        if (!(req.memoryTypeBits & (1u << r->type)) || split % req.alignment || c->region_offset % req.alignment ||
-            c->region_offset + shared > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
-        if (!split) {
+        VkDeviceSize start = c->region_start, length = sparse ? c->region_length : req.size;
+        if (!(req.memoryTypeBits & (1u << r->type)) || start % req.alignment || length % req.alignment ||
+            c->region_offset % req.alignment || start + length > req.size || c->region_offset + length > r->bytes)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (!sparse) {
             CHECK(vkBindBufferMemory(c->device, c->local_buffer, r->memory, c->region_offset));
             return VK_SUCCESS;
         }
-        CHECK(check_budget(c, r->type, split));
+        // The arena's own memory holds the bytes before and after the range.
+        VkDeviceSize own = req.size - length, after = req.size - start - length;
+        CHECK(check_budget(c, r->type, own));
         VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = split, .memoryTypeIndex = r->type};
+            .allocationSize = own, .memoryTypeIndex = r->type};
         CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
-        VkSparseMemoryBind binds[2] = {
-            {.resourceOffset = 0, .size = split, .memory = c->local_memory, .memoryOffset = 0},
-            {.resourceOffset = split, .size = shared, .memory = r->memory, .memoryOffset = c->region_offset}};
-        VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = 2, .pBinds = binds};
+        VkSparseMemoryBind binds[3];
+        uint32_t n = 0;
+        if (start) binds[n++] = (VkSparseMemoryBind){.resourceOffset = 0, .size = start, .memory = c->local_memory};
+        binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = length, .memory = r->memory,
+                                          .memoryOffset = c->region_offset};
+        if (after) binds[n++] = (VkSparseMemoryBind){.resourceOffset = start + length, .size = after,
+                                                     .memory = c->local_memory, .memoryOffset = start};
+        VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = n, .pBinds = binds};
         VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer};
         VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence;
@@ -570,13 +584,73 @@ uint64_t citri_region_alignment(Compute *c) {
     return req.alignment;
 }
 
-// Place the arena (before its upload) from split on in the region at offset.
-int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, uint32_t split) {
-    if (c->local_buffer || !r || r->device != c->device || split >= c->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+/* Place the arena's bytes start...start+length (before its upload) in the
+ * region at offset; start 0 and the arena's size place all of it. */
+int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, uint64_t start, uint64_t length) {
+    if (c->local_buffer || !r || r->device != c->device || !length || start + length > c->bytes)
+        return VK_ERROR_INITIALIZATION_FAILED;
     c->region = r;
     c->region_offset = offset;
-    c->region_split = split;
+    c->region_start = start;
+    c->region_length = start == 0 && length == c->bytes ? c->bytes : length;
     return VK_SUCCESS;
+}
+
+// A device buffer of the arena's own, outside any region.
+int citri_side_create(Compute *c, uint64_t bytes) {
+    VkResult rc;
+    if (c->side || !bytes) return VK_ERROR_INITIALIZATION_FAILED;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->side));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, c->side, &req);
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+    uint32_t i = 0;
+    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
+           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    CHECK(check_budget(c, i, req.size));
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
+    CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->side_memory));
+    CHECK(vkBindBufferMemory(c->device, c->side, c->side_memory, 0));
+    return VK_SUCCESS;
+fail:
+    return rc;
+}
+
+/* Copy between the arena and its side buffer: triples of arena byte
+ * offset, side byte offset and length, into the side buffer when to_side.
+ * Runs after the queue's earlier work and before its later work. */
+int citri_side_copy(Compute *c, const uint64_t *triples, uint32_t count, int to_side) {
+    VkResult rc;
+    if (!c->side || !c->local_buffer || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkBufferCopy *copies = calloc(count, sizeof(*copies));
+    if (!copies) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < count; ++i)
+        copies[i] = to_side ? (VkBufferCopy){triples[3*i], triples[3*i+1], triples[3*i+2]}
+                            : (VkBufferCopy){triples[3*i+1], triples[3*i], triples[3*i+2]};
+    VkCommandBuffer tmp;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if ((rc = vkAllocateCommandBuffers(c->device, &ca, &tmp)) != VK_SUCCESS) { free(copies); return rc; }
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(vkBeginCommandBuffer(tmp, &begin));
+    memory_barrier(tmp, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdCopyBuffer(tmp, to_side ? c->local_buffer : c->side, to_side ? c->side : c->local_buffer, count, copies);
+    memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    CHECK(vkEndCommandBuffer(tmp));
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+    CHECK(vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE));
+    rc = vkQueueWaitIdle(c->queue);
+fail:
+    vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+    free(copies);
+    return rc;
 }
 
 /* Keep host copies of the arena ranges (byte offset and length pairs) that

@@ -40,7 +40,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # numbers and symbols.
   def initialize(model: Models::DEFAULT, context_size: 262_144, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
-                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096)
+                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
+                 share_drafter: false)
     @context_size = integer('context-size', context_size)
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
@@ -80,7 +81,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
-                                 ram_mib: budget, storage: storage, images: @images, image_token: @image_token)
+                                 ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
+                                 share_drafter: share_drafter)
     @cache.allocate(@defaults)
   end
 

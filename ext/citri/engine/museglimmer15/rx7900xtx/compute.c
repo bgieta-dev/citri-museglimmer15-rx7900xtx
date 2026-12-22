@@ -229,8 +229,19 @@ static VALUE r_region_alignment(VALUE self, VALUE ctx) {
     return ULL2NUM(citri_region_alignment(gpu(ctx)));
 }
 
-static VALUE r_place_in_region(VALUE self, VALUE ctx, VALUE region, VALUE offset, VALUE split) {
-    return INT2NUM(citri_place_in_region(gpu(ctx), region_of(region), NUM2ULL(offset), NUM2UINT(split)));
+static VALUE r_place_in_region(VALUE self, VALUE ctx, VALUE region, VALUE offset, VALUE start, VALUE length) {
+    return INT2NUM(citri_place_in_region(gpu(ctx), region_of(region), NUM2ULL(offset), NUM2ULL(start), NUM2ULL(length)));
+}
+
+static VALUE r_side_create(VALUE self, VALUE ctx, VALUE bytes) {
+    return INT2NUM(citri_side_create(gpu(ctx), NUM2ULL(bytes)));
+}
+
+static VALUE r_side_copy(VALUE self, VALUE ctx, VALUE triples, VALUE to_side) {
+    Check_Type(triples, T_STRING);
+    long n = RSTRING_LEN(triples) / 24;
+    if (n * 24 != RSTRING_LEN(triples)) rb_raise(rb_eArgError, "expected offset, offset and length triples");
+    return INT2NUM(citri_side_copy(gpu(ctx), (const uint64_t *)RSTRING_PTR(triples), (uint32_t)n, RTEST(to_side)));
 }
 
 static VALUE r_keep_image(VALUE self, VALUE ctx, VALUE ranges) {
@@ -435,7 +446,9 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "create_region", r_create_region, 2);
     rb_define_singleton_method(mod, "free_region", r_free_region, 1);
     rb_define_singleton_method(mod, "region_alignment", r_region_alignment, 1);
-    rb_define_singleton_method(mod, "place_in_region", r_place_in_region, 4);
+    rb_define_singleton_method(mod, "place_in_region", r_place_in_region, 5);
+    rb_define_singleton_method(mod, "side_create", r_side_create, 2);
+    rb_define_singleton_method(mod, "side_copy", r_side_copy, 3);
     rb_define_singleton_method(mod, "keep_image", r_keep_image, 2);
     rb_define_singleton_method(mod, "restore_image", r_restore_image, 1);
     rb_define_singleton_method(mod, "finish", r_finish, 1);

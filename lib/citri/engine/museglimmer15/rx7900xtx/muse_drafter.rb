@@ -22,7 +22,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     LATTICE_WORDS = CANDIDATES + CANDIDATES*CANDIDATES
     # Verification takes up to eight rows: the anchor and seven proposals.
     PROPOSALS = 7
-    attr_reader :gather, :inject_position, :anchor, :taps, :mask
+    attr_reader :gather, :inject_position, :anchor, :taps, :mask, :sources
 
     # sources: the word offsets of the five target taps (in tap order) in
     # the arenas bound at bindings 1 to 5.

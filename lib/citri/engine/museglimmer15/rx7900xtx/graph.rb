@@ -59,7 +59,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    attr_reader :zero
+    attr_reader :zero, :temporaries_base
+
+    # Words that another arena of the shared region overwrites (see
+    # SharedRegion): the state there is scratch that needs no saving.
+    attr_accessor :shared_span
+
+    # The state ranges that snapshots save and restore.
+    def state_ranges
+      return @zero unless @shared_span
+      first, last = @shared_span
+      @zero.reject do |offset, words|
+        inside = offset >= first && offset+words <= last
+        raise 'state straddles the shared span' if !inside && offset < last && offset+words > first
+        inside
+      end
+    end
 
     def kv_bytes(tokens)
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
@@ -88,8 +103,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # shared: contexts on the same device whose arenas the shaders read at
-    # bindings 1, 2, ... (the first one's device is used).
-    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [])
+    # bindings 1, 2, ... (the first one's device is used). region: a
+    # SharedRegion that places part or all of this arena (resident only).
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [],
+            region: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       Compute.open(arena_bytes, paths.shift, parent: previous&.first || shared.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0,
                    shared_buffers: shared.size, lifetime: lifetime) do |ctx, arena|
@@ -135,7 +152,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
+          region&.place(self, ctx, lifetime)
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
+          region&.keep(self, ctx)
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback
@@ -144,7 +163,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
             @kv_scratch = [offset, [1024**2, @capacity*stride].min]
             ranges << @kv_scratch
           end
-          arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
+          arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? state_ranges : []))
           Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4) if previous
           inputs = [[@position * 4, 4]] + extra_inputs.map { |addr, words| [addr * 4, words * 4] }
           inputs.unshift([@input * 4, input_width * 4]) unless previous
@@ -169,7 +188,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           Compute.check(Compute.finish(ctx))
         end
         record_extra_schedules(ctx, previous, readback) if resident
-        Compute.record_state_transfers(ctx, @zero) if lifetime
+        Compute.record_state_transfers(ctx, state_ranges) if lifetime
         yield ctx, arena, name
       end
     end

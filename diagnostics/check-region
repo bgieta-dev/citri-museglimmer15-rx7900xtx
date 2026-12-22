@@ -15,28 +15,38 @@ vk.open(8 * mib, shader) do |a, arena_a|
   page = vk.region_alignment(a)
   puts "sparse page #{page} bytes"
   abort 'sparse binding is unavailable' if page.zero?
-  split = 4 * mib
+  # A's bytes 2 to 6 MiB live in the region; the rest is A's own.
+  start = 2 * mib
   region = vk.create_region(a, 4 * mib)
-  vk.check(vk.place_in_region(a, region, 0, split))
+  vk.check(vk.place_in_region(a, region, 0, start, 4 * mib))
   arena_a[0, 8 * mib] = 'A' * (8 * mib)
   vk.check(vk.upload(a))
-  vk.check(vk.keep_image(a, [split, mib].pack('Q2')))
-  # The output copies the tail's first megabyte back into the mapped arena.
-  vk.output(a, split, mib)
+  vk.check(vk.keep_image(a, [start, mib].pack('Q2')))
+  vk.check(vk.side_create(a, mib))
+  # The output copies the whole arena back into the mapped one.
+  vk.output(a, 0, 8 * mib)
   vk.check(vk.finish(a))
   vk.check(vk.run(a))
-  check.call('A reads its own tail after upload', arena_a[split, mib] == 'A' * mib)
+  check.call('A reads its own range after upload', arena_a[start, mib] == 'A' * mib)
   vk.open(4 * mib, shader, parent: a) do |b, arena_b|
-    vk.check(vk.place_in_region(b, region, 0, 0))
+    vk.check(vk.place_in_region(b, region, 0, 0, 4 * mib))
     arena_b[0, 4 * mib] = 'B' * (4 * mib)
     vk.check(vk.upload(b))
     vk.check(vk.finish(b))
     vk.check(vk.run(a))
-    check.call("A's tail shows B's upload (the region aliases)", arena_a[split, mib] == 'B' * mib)
-    check.call("A's private head is untouched", arena_a[0, mib] == 'A' * mib)
+    check.call("A's range shows B's upload (the region aliases)", arena_a[start, 4 * mib] == 'B' * (4 * mib))
+    check.call("A's own bytes before and after are untouched",
+               arena_a[0, start] == 'A' * start && arena_a[start + 4 * mib, 2 * mib] == 'A' * (2 * mib))
     vk.check(vk.restore_image(a))
     vk.check(vk.run(a))
-    check.call('restore_image brings back the kept range', arena_a[split, mib] == 'A' * mib)
+    check.call('restore_image brings back the kept range', arena_a[start, mib] == 'A' * mib)
+    check.call('the rest of the range keeps what B wrote', arena_a[start + mib, 3 * mib] == 'B' * (3 * mib))
+    # The side buffer: A's first megabyte out, and back over the last one.
+    vk.check(vk.side_copy(a, [0, 0, mib].pack('Q3'), true))
+    vk.check(vk.side_copy(a, [7 * mib, 0, mib].pack('Q3'), false))
+    vk.check(vk.side_copy(a, [start + mib, 0, mib].pack('Q3'), false))
+    vk.check(vk.run(a))
+    check.call('side copies move bytes within the arena', arena_a[start + mib, mib] == 'A' * mib)
   end
   vk.free_region(region)
 end

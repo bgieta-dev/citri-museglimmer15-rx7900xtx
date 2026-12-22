@@ -13,33 +13,39 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   class MuseDraft
     # With a lifetime (the server's), the drafter outlives the block and can
     # save and restore its K/V rings.
-    def self.open(draft, target, capacity, verifier, lifetime: nil)
+    # graph: the MuseDrafter, when the caller built it (for a SharedRegion,
+    # region:).
+    def self.open(draft, target, capacity, verifier, lifetime: nil, graph: nil, region: nil)
       contexts, offsets = verifier.tap_sources.transpose
-      graph = MuseDrafter.new(draft, target, capacity, sources: offsets)
+      graph ||= MuseDrafter.new(draft, target, capacity, sources: offsets)
+      raise ArgumentError, "the drafter's sources are not the verifier's taps" unless graph.sources == offsets
       embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
       lifetime&.defer { embedding.close }
-      graph.run(resident: true, shared: contexts, lifetime: lifetime) do |ctx, arena, _|
+      graph.run(resident: true, shared: contexts, lifetime: lifetime, region: region) do |ctx, arena, _|
         yield new(graph, ctx, arena, embedding)
       end
     ensure
       embedding&.close unless lifetime
     end
 
-    def state_bytes = @graph.zero.sum { |_, words| words*4 }
+    def state_bytes = @graph.state_ranges.sum { |_, words| words*4 }
+
+    # The arena as uploaded, after another user of the shared region.
+    def restore_image = Compute.check(Compute.restore_image(@ctx))
 
     # The K/V rings after the committed rows, including a deferred set, as
     # [ranges, nil] for the prompt cache.
     def snapshot
       flush_injection
       Compute.check(Compute.run_chain([@ctx], 1, Compute::SAVE_STATE))
-      [Compute.read_state(@arena, @graph.zero), nil]
+      [Compute.read_state(@arena, @graph.state_ranges), nil]
     end
 
     # Rings from a snapshot, or cleared (nil): a cleared drafter sees no
     # context until rows are injected again.
     def rewind(snapshot)
       @pending = nil
-      Compute.write_state(@arena, @graph.zero, snapshot&.first)
+      Compute.write_state(@arena, @graph.state_ranges, snapshot&.first)
       Compute.check(Compute.run_chain([@ctx], 1, Compute::LOAD_STATE))
     end
 
