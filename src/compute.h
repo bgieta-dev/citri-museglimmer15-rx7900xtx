@@ -2,6 +2,13 @@
 #include <vulkan/vulkan.h>
 
 typedef struct Compute Compute;
+typedef struct CitriRegion CitriRegion;
+int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out);
+void citri_region_free(CitriRegion *r);
+uint64_t citri_region_alignment(Compute *c);
+int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, uint32_t split);
+int citri_keep_image(Compute *c, const uint64_t *ranges, uint32_t count);
+int citri_restore_image(Compute *c);
 void citri_free(Compute *c);
 void citri_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_mask);
 int citri_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);

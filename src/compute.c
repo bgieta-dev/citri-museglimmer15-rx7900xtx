@@ -9,10 +9,20 @@
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
+/* Device memory that several arenas use in turn (the residency design's
+ * shared region): one arena wholly, or the tail of others from an offset.
+ * Their contents alias, so a user restores what it needs before running. */
+struct CitriRegion {
+    VkDevice device;
+    VkDeviceMemory memory;
+    VkDeviceSize bytes;
+    uint32_t type;
+};
+
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32;
+    int owns_device, profile_mode, recording_mode, wave32, sparse;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -24,6 +34,15 @@ struct Compute {
     int owns_workspace, borrows_local;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
+    /* With a region, the arena from region_split on (all of it when 0) lives
+     * in the region at region_offset. image keeps host copies of ranges to
+     * restore after another user of the region overwrote them. */
+    CitriRegion *region;
+    VkDeviceSize region_offset;
+    uint32_t region_split, image_count;
+    VkBuffer image_buffer;
+    VkDeviceMemory image_memory;
+    VkBufferCopy *image_copies;
     VkBuffer buffer;
     VkDeviceMemory memory;
     void *mapped;
@@ -62,12 +81,15 @@ void citri_free(Compute *c) {
         }
         if (!c->borrows_local) vkDestroyBuffer(c->device, c->local_buffer, NULL);
         vkFreeMemory(c->device, c->local_memory, NULL);
+        vkDestroyBuffer(c->device, c->image_buffer, NULL);
+        vkFreeMemory(c->device, c->image_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
     free(c->spans);
+    free(c->image_copies);
     free(c);
 }
 
@@ -236,6 +258,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
         c->wave32 = parent->wave32;
+        c->sparse = parent->sparse;
         c->queue = parent->queue;
         family = parent->family;
         timestamps = parent->timestamp_ns > 0;
@@ -257,6 +280,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
         while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
         timestamps = family < n && families[family].timestampValidBits == 64;
+        int sparse_queue = family < n && (families[family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
         free(families);
         if (family == n) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         float priority = 1;
@@ -292,8 +316,14 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         if (!cooperative) v12.pNext = NULL;
         v13.pNext = &v11;
         const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        // Shared regions bind arena tails sparsely, aliasing another arena.
+        c->sparse = sparse_queue && features.features.sparseBinding && features.features.sparseResidencyBuffer &&
+                    features.features.sparseResidencyAliased;
+        VkPhysicalDeviceFeatures2 enabled = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
+        enabled.features.sparseBinding = enabled.features.sparseResidencyBuffer =
+            enabled.features.sparseResidencyAliased = c->sparse ? VK_TRUE : VK_FALSE;
         VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &v13,
+            .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pNext = &enabled,
             .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
         CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
@@ -437,9 +467,38 @@ static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (c->region && c->region_split)
+        bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                   VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->local_buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
+    if (c->region) {
+        CitriRegion *r = c->region;
+        VkDeviceSize split = c->region_split, shared = req.size - split;
+        if (!(req.memoryTypeBits & (1u << r->type)) || split % req.alignment || c->region_offset % req.alignment ||
+            c->region_offset + shared > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+        if (!split) {
+            CHECK(vkBindBufferMemory(c->device, c->local_buffer, r->memory, c->region_offset));
+            return VK_SUCCESS;
+        }
+        CHECK(check_budget(c, r->type, split));
+        VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = split, .memoryTypeIndex = r->type};
+        CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
+        VkSparseMemoryBind binds[2] = {
+            {.resourceOffset = 0, .size = split, .memory = c->local_memory, .memoryOffset = 0},
+            {.resourceOffset = split, .size = shared, .memory = r->memory, .memoryOffset = c->region_offset}};
+        VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = 2, .pBinds = binds};
+        VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer};
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence;
+        CHECK(vkCreateFence(c->device, &fi, NULL, &fence));
+        rc = vkQueueBindSparse(c->queue, 1, &bind, fence);
+        if (rc == VK_SUCCESS) rc = vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(c->device, fence, NULL);
+        return rc;
+    }
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
     uint32_t i = 0;
@@ -452,6 +511,139 @@ static int allocate_local(Compute *c) {
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
     CHECK(vkBindBufferMemory(c->device, c->local_buffer, c->local_memory, 0));
     return VK_SUCCESS;
+fail:
+    return rc;
+}
+
+/* A region for arenas of c's device, checked against the VRAM budget. Its
+ * memory type suits plain and sparse arenas; alignment() gives the page that
+ * placements must respect. */
+int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out) {
+    VkResult rc;
+    *out = NULL;
+    if (!c->sparse) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 1 << 20,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBuffer probe[2];
+    VkMemoryRequirements req[2];
+    for (int k = 0; k < 2; ++k) {
+        bi.flags = k ? VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                       VK_BUFFER_CREATE_SPARSE_ALIASED_BIT : 0;
+        if ((rc = vkCreateBuffer(c->device, &bi, NULL, &probe[k])) != VK_SUCCESS) return rc;
+        vkGetBufferMemoryRequirements(c->device, probe[k], &req[k]);
+        vkDestroyBuffer(c->device, probe[k], NULL);
+    }
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+    uint32_t bits = req[0].memoryTypeBits & req[1].memoryTypeBits, i = 0;
+    while (i < mem.memoryTypeCount && (!(bits & (1u << i)) ||
+           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if ((rc = check_budget(c, i, bytes)) != VK_SUCCESS) return rc;
+    CitriRegion *r = calloc(1, sizeof(*r));
+    if (!r) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bytes, .memoryTypeIndex = i};
+    if ((rc = vkAllocateMemory(c->device, &alloc, NULL, &r->memory)) != VK_SUCCESS) { free(r); return rc; }
+    r->device = c->device;
+    r->bytes = bytes;
+    r->type = i;
+    *out = r;
+    return VK_SUCCESS;
+}
+
+void citri_region_free(CitriRegion *r) {
+    if (!r) return;
+    vkFreeMemory(r->device, r->memory, NULL);
+    free(r);
+}
+
+// The sparse page: arena splits and region offsets are multiples of it.
+uint64_t citri_region_alignment(Compute *c) {
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 1 << 20,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT};
+    VkBuffer probe;
+    if (!c->sparse || vkCreateBuffer(c->device, &bi, NULL, &probe) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, probe, &req);
+    vkDestroyBuffer(c->device, probe, NULL);
+    return req.alignment;
+}
+
+// Place the arena (before its upload) from split on in the region at offset.
+int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, uint32_t split) {
+    if (c->local_buffer || !r || r->device != c->device || split >= c->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+    c->region = r;
+    c->region_offset = offset;
+    c->region_split = split;
+    return VK_SUCCESS;
+}
+
+/* Keep host copies of the arena ranges (byte offset and length pairs) that
+ * another user of the region overwrites, from the uploaded image; call it
+ * after upload and before compaction frees that image. */
+int citri_keep_image(Compute *c, const uint64_t *ranges, uint32_t count) {
+    VkResult rc;
+    if (!c->local_buffer || !c->mapped || c->image_buffer || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDeviceSize total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ranges[2*i] + ranges[2*i+1] > c->bytes || !ranges[2*i+1]) return VK_ERROR_INITIALIZATION_FAILED;
+        total += ranges[2*i+1];
+    }
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = total, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->image_buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, c->image_buffer, &req);
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+    VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t i = 0;
+    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
+           (mem.memoryTypes[i].propertyFlags & want) != want ||
+           (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
+    CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->image_memory));
+    CHECK(vkBindBufferMemory(c->device, c->image_buffer, c->image_memory, 0));
+    uint8_t *host;
+    CHECK(vkMapMemory(c->device, c->image_memory, 0, total, 0, (void **)&host));
+    c->image_copies = calloc(count, sizeof(*c->image_copies));
+    if (!c->image_copies) { vkUnmapMemory(c->device, c->image_memory); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    VkDeviceSize at = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        memcpy(host + at, (const uint8_t *)c->mapped + ranges[2*k], ranges[2*k+1]);
+        c->image_copies[k] = (VkBufferCopy){.srcOffset = at, .dstOffset = ranges[2*k], .size = ranges[2*k+1]};
+        at += ranges[2*k+1];
+    }
+    vkUnmapMemory(c->device, c->image_memory);
+    c->image_count = count;
+    return VK_SUCCESS;
+fail:
+    return rc;
+}
+
+// Copy the kept ranges back into the arena, ready for its schedules.
+int citri_restore_image(Compute *c) {
+    VkResult rc;
+    if (!c->image_count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer tmp;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    CHECK(vkAllocateCommandBuffers(c->device, &ca, &tmp));
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(vkBeginCommandBuffer(tmp, &begin));
+    memory_barrier(tmp, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdCopyBuffer(tmp, c->image_buffer, c->local_buffer, c->image_count, c->image_copies);
+    memory_barrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    CHECK(vkEndCommandBuffer(tmp));
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &tmp};
+    CHECK(vkQueueSubmit(c->queue, 1, &submit, VK_NULL_HANDLE));
+    rc = vkQueueWaitIdle(c->queue);
+    vkFreeCommandBuffers(c->device, c->commands, 1, &tmp);
+    return rc;
 fail:
     return rc;
 }
