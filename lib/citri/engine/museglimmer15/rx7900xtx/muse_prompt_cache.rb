@@ -114,6 +114,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @build = build
     end
 
+    # The VRAM that the image encoder could have, moving the drafter out.
+    def room_for_images = Compute.vram_available(@gpu_index) + (@region && !@released ? @region.bytes : 0)
+
     # The bytes the shared region saves (nil without one).
     def shared_bytes = @region&.saved_bytes
 
@@ -135,6 +138,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       key = self.class.configuration(sampling)
       return if key == @configuration
       park(@session_limit) if @target
+      # The new graphs allocate their memory anew, so the encoder gives it up.
+      @images.close_gpu if @released
+      @released = false
       release_graph
       @lifetime = Compute::Lifetime.new
       build, @build = @build, nil
@@ -142,11 +148,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter)
       end
       graphs = build.body + [self.class.head(@model, @capacity, sampling)]
-      @region = (SharedRegion.new(graphs, build.drafter) if @share_drafter)
+      # With images encoded on the GPU, the drafter stays in a region of its
+      # own when it does not share one, so that the encoder can take its
+      # memory (make_room).
+      @region = if @share_drafter
+                  SharedRegion.new(graphs, build.drafter)
+                elsif build.drafter && @images&.gpu?
+                  SharedRegion.new([], build.drafter)
+                end
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
       MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, candidates: key.first, sampling: sampling,
-                        gpu_index: @gpu_index, lifetime: @lifetime, graphs: graphs, region: @region,
-                        ring: (window if @region)) do |target|
+                        gpu_index: @gpu_index, lifetime: @lifetime, graphs: graphs, region: (@region if @share_drafter),
+                        ring: (window if @share_drafter)) do |target|
         @target = target
         target.set_images(@images, @image_token) if @images
         if @draft_model
@@ -156,6 +169,49 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
       end
       @configuration = key
+      if @images&.gpu?
+        @vram = VRAMCounter.new(Compute.pci_address(@target.context))
+        @images.gpu_address = @vram.address
+        @images.gate = method(:make_room)
+      end
+    end
+
+    # Before the image encoder opens on the GPU (Images#gate): leaves bytes
+    # of VRAM free, giving the encoder the region's memory (the drafter's,
+    # and with sharing the prefill workspaces') when needed. Refuses the
+    # image when it cannot.
+    def make_room(bytes)
+      available = Compute.vram_available(@gpu_index)
+      return if available >= bytes
+      unless @region && !@released && available + @region.bytes >= bytes
+        message = "GPU memory is full: an image needs #{bytes / 2**20} MiB and #{available / 2**20} MiB are free"
+        warn "error: refusing an image: #{message}"
+        raise ArgumentError, message
+      end
+      warn 'moving the drafter out of GPU memory for the image encoder'
+      @drafter.evict
+      used = @vram.used
+      Compute.check(Compute.release_region(@region.region))
+      @released = true
+      @vram.wait { |now| now <= used - @region.bytes + VRAMCounter::SLACK }
+      @before_encoder = @vram.used
+    end
+
+    # Before the text model runs again: the encoder closes and the region
+    # gets memory back; without sharing, the drafter comes back too (with
+    # sharing, decode brings it back after prefill).
+    def restore_text(timings)
+      return unless @released
+      excluded(timings) do
+        @images.close_gpu
+        @vram.wait { |now| now <= @before_encoder + VRAMCounter::SLACK }
+        Compute.check(Compute.acquire_region(@region.region))
+        @released = false
+        unless @share_drafter
+          warn 'reloading the drafter'
+          @drafter.restore
+        end
+      end
     end
 
     def window = @draft_model&.metadata&.fetch('dflash.attention.sliding_window')
@@ -165,7 +221,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The drafter needs the features of the last positions of its window.
     def prefill_segment(ids, pos, stop, timings)
-      return prefill_shared(ids, pos, stop, timings) if @region
+      restore_text(timings)
+      return prefill_shared(ids, pos, stop, timings) if @share_drafter
       window = self.window
       # Everything before this suffix falls out of the drafter's sliding window.
       @drafter.rewind(nil) if @drafter && stop-pos > window
@@ -189,7 +246,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # With a shared region the drafter is out: the segment's rows that its
-    # window will need go to the feature ring, for decode to inject.
+    # window will need go to the feature ring, injected once the prompt's
+    # last segment is done.
     def prefill_shared(ids, pos, stop, timings)
       window = self.window
       excluded(timings) do
@@ -219,6 +277,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         from = stop-window
       end
       @drafter.deferred = [from, stop]
+      # The checkpoint after the prompt's last segment must hold a current
+      # drafter (see Citri::PromptCache), so the drafter comes back now.
+      restore_drafter(stop, timings) if stop == ids.size-1
     end
 
     # The drafter back in the region, with the features the prompt left.
@@ -239,7 +300,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def decode(ids, boundary, limit, sampling, seed, timings, &emit)
-      restore_drafter(boundary, timings) if @region
+      restore_text(timings)
+      restore_drafter(boundary, timings) if @share_drafter
       rng = Random.new(seed)
       token = sampling.sample(@target.step(ids.last), rng)
       @drafter&.inject(boundary, 0, 1, defer: true)

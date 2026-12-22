@@ -10,8 +10,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # restores its spans' parameters before it prefills, and the drafter its
   # arena (from a host image) before it decodes; ResidentDrafter keeps track.
   class SharedRegion
-    # The bytes that sharing saves, known once the first arena is placed.
-    attr_reader :saved_bytes
+    # The bytes that sharing saves, the region (Compute::Region) and its
+    # size, known once the first arena is placed.
+    attr_reader :saved_bytes, :region, :bytes
 
     # The sparse page that the estimate assumes (RADV's on RDNA3).
     PAGE = 4096
@@ -71,8 +72,41 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       @placements[@drafter] = [0, [[0, @drafter.arena_bytes]]]
       @saved_bytes = at
-      region = @region = Compute.create_region(ctx, [at, (@drafter.arena_bytes+page-1)/page*page].max)
+      @bytes = [at, (@drafter.arena_bytes+page-1)/page*page].max
+      region = @region = Compute.create_region(ctx, @bytes)
       lifetime.defer { Compute.free_region(region) }
+    end
+  end
+
+  # amdgpu's count of the VRAM in use on the GPU at a PCI address, which
+  # drops some time after memory is freed: before memory goes to another
+  # user, wait until the count shows the freeing.
+  class VRAMCounter
+    # What the count may stay above the expected value by (the driver's
+    # and other processes' allocations meanwhile).
+    SLACK = 64 * 2**20
+    TIMEOUT = 2.0
+    attr_reader :address
+
+    def initialize(address)
+      @address = address
+      path = "/sys/bus/pci/devices/#{address}/mem_info_vram_used"
+      @path = path if address && File.readable?(path)
+    end
+
+    def used = @path ? File.read(@path).to_i : 0
+
+    # Waits until the block accepts the count, or TIMEOUT.
+    def wait
+      return unless @path
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + TIMEOUT
+      until yield(used)
+        if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          warn 'warning: freed GPU memory has not come back yet'
+          return
+        end
+        sleep 0.005
+      end
     end
   end
 

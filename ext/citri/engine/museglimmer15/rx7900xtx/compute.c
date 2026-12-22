@@ -234,6 +234,19 @@ static VALUE r_vram_available(VALUE self, VALUE index) {
     return ULL2NUM(bytes);
 }
 
+static VALUE r_release_region(VALUE self, VALUE region) {
+    return INT2NUM(citri_region_release(region_of(region)));
+}
+
+static VALUE r_acquire_region(VALUE self, VALUE region) {
+    return INT2NUM(citri_region_acquire(region_of(region)));
+}
+
+static VALUE r_pci_address(VALUE self, VALUE ctx) {
+    char address[16];
+    return citri_pci_address(gpu(ctx), address) ? Qnil : rb_str_new_cstr(address);
+}
+
 static VALUE r_region_alignment(VALUE self, VALUE ctx) {
     return ULL2NUM(citri_region_alignment(gpu(ctx)));
 }
@@ -460,6 +473,9 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "free_region", r_free_region, 1);
     rb_define_singleton_method(mod, "region_alignment", r_region_alignment, 1);
     rb_define_singleton_method(mod, "vram_available", r_vram_available, 1);
+    rb_define_singleton_method(mod, "release_region", r_release_region, 1);
+    rb_define_singleton_method(mod, "acquire_region", r_acquire_region, 1);
+    rb_define_singleton_method(mod, "pci_address", r_pci_address, 1);
     rb_define_singleton_method(mod, "place_in_region", r_place_in_region, 4);
     rb_define_singleton_method(mod, "side_create", r_side_create, 2);
     rb_define_singleton_method(mod, "side_copy", r_side_copy, 3);

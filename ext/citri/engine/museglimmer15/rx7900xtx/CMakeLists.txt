@@ -10,8 +10,10 @@ set(llama_src "${root}/deps/llama.cpp")
 set(BUILD_SHARED_LIBS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(GGML_BACKEND_DL OFF)
-# Image input: build llama.cpp's mtmd library on its own, without video.
+# Image input: build llama.cpp's mtmd library on its own, without video,
+# with ggml's Vulkan backend for encoding on the GPU.
 set(LLAMA_BUILD_MTMD ON)
+set(GGML_VULKAN ON CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${llama_src}" llama EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)

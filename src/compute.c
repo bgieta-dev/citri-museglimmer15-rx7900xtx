@@ -14,9 +14,10 @@ typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
  * Their contents alias, so a user restores what it needs before running. */
 struct CitriRegion {
     VkDevice device;
-    VkDeviceMemory memory;
+    VkDeviceMemory memory;  // VK_NULL_HANDLE while released
     VkDeviceSize bytes;
-    uint32_t type;
+    uint32_t type, user_count;
+    Compute **users;        // the arenas placed in it, for rebinding
 };
 
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
@@ -624,7 +625,76 @@ int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out) {
 void citri_region_free(CitriRegion *r) {
     if (!r) return;
     vkFreeMemory(r->device, r->memory, NULL);
+    free(r->users);
     free(r);
+}
+
+// Binds every user's ranges to memory (VK_NULL_HANDLE unbinds them).
+static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
+    VkResult rc = VK_SUCCESS;
+    uint32_t total = 0;
+    for (uint32_t u = 0; u < r->user_count; ++u) total += r->users[u]->region_count;
+    VkSparseMemoryBind *binds = calloc(total ? total : 1, sizeof(*binds));
+    VkSparseBufferMemoryBindInfo *infos = calloc(r->user_count ? r->user_count : 1, sizeof(*infos));
+    if (!binds || !infos) { free(binds); free(infos); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+    uint32_t n = 0;
+    for (uint32_t u = 0; u < r->user_count; ++u) {
+        Compute *c = r->users[u];
+        VkDeviceSize at = c->region_offset;
+        infos[u] = (VkSparseBufferMemoryBindInfo){.buffer = c->local_buffer, .bindCount = c->region_count, .pBinds = binds + n};
+        for (uint32_t k = 0; k < c->region_count; ++k) {
+            binds[n++] = (VkSparseMemoryBind){.resourceOffset = c->region_ranges[2*k], .size = c->region_ranges[2*k+1],
+                                              .memory = memory, .memoryOffset = memory ? at : 0};
+            at += c->region_ranges[2*k+1];
+        }
+    }
+    VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = r->user_count, .pBufferBinds = infos};
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    if (r->user_count && (rc = vkCreateFence(r->device, &fi, NULL, &fence)) == VK_SUCCESS) {
+        rc = vkQueueBindSparse(r->users[0]->queue, 1, &bind, fence);
+        if (rc == VK_SUCCESS) rc = vkWaitForFences(r->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(r->device, fence, NULL);
+    }
+    free(binds);
+    free(infos);
+    return rc;
+}
+
+/* Frees the region's memory once the queue is idle; its users must not run
+ * until citri_region_acquire gives it memory again. */
+int citri_region_release(CitriRegion *r) {
+    if (!r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
+    if (rc == VK_SUCCESS) rc = bind_region_users(r, VK_NULL_HANDLE);
+    if (rc != VK_SUCCESS) return rc;
+    vkFreeMemory(r->device, r->memory, NULL);
+    r->memory = VK_NULL_HANDLE;
+    return VK_SUCCESS;
+}
+
+/* New memory for a released region, checked against the VRAM budget and
+ * bound where the old was. Its contents are undefined: users restore them. */
+int citri_region_acquire(CitriRegion *r) {
+    if (r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult rc = check_budget(r->users[0], r->type, r->bytes);
+    if (rc != VK_SUCCESS) return rc;
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = r->bytes, .memoryTypeIndex = r->type};
+    VkDeviceMemory memory;
+    if ((rc = vkAllocateMemory(r->device, &alloc, NULL, &memory)) != VK_SUCCESS) return rc;
+    if ((rc = bind_region_users(r, memory)) != VK_SUCCESS) { vkFreeMemory(r->device, memory, NULL); return rc; }
+    r->memory = memory;
+    return VK_SUCCESS;
+}
+
+// The GPU's PCI address as "domain:bus:device.function", in lower case.
+int citri_pci_address(Compute *c, char out[16]) {
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pci};
+    vkGetPhysicalDeviceProperties2(c->gpu, &props);
+    if (!pci.pciBus && !pci.pciDevice && !pci.pciDomain) return VK_ERROR_FEATURE_NOT_PRESENT;
+    snprintf(out, 16, "%04x:%02x:%02x.%x", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+    return VK_SUCCESS;
 }
 
 // The sparse page: arena splits and region offsets are multiples of it.
@@ -650,6 +720,10 @@ int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, const uin
     c->region_ranges = malloc(2 * count * sizeof(*c->region_ranges));
     if (!c->region_ranges) return VK_ERROR_OUT_OF_HOST_MEMORY;
     memcpy(c->region_ranges, ranges, 2 * count * sizeof(*c->region_ranges));
+    Compute **users = realloc(r->users, (r->user_count + 1) * sizeof(*users));
+    if (!users) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    users[r->user_count++] = c;
+    r->users = users;
     c->region_count = count;
     c->region = r;
     c->region_offset = offset;

@@ -83,13 +83,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
-    @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
+    @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length'), gpu: true) if mmproj
     build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
                                  share_drafter: build.share, build: build)
     @cache.allocate(@defaults)
+    if @images&.gpu? && (room = @cache.room_for_images) < @images.gpu_bytes
+      warn "warning: images need #{@images.gpu_bytes / 2**20} MiB of GPU memory and #{room / 2**20} MiB can be made free; " \
+           'requests with images will be refused'
+    end
   end
 
   DEFAULT_CONTEXT = 262_144
@@ -233,7 +237,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     return ids if images.empty?
     raise ArgumentError, 'images need a server started with --mmproj' unless @images
     raise ArgumentError, 'image markers do not match the images' unless ids.count(@image_token) == images.size
-    expanded = images.map { |bytes| @images.ids(bytes) }
+    # Encoding on the GPU may take the drafter's memory (MusePromptCache#make_room),
+    # so it waits for any generation to end.
+    expanded = SLOT.synchronize { images.map { |bytes| @images.ids(bytes) } }
     ids.flat_map { |id| id == @image_token ? expanded.shift : id }
   end
 end

@@ -256,6 +256,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ring_copy(position, count, false) { |i| i }
     end
 
+    # The first group's context, on the device all the groups share.
+    def context = @chain.first
+
     # The five tap groups' contexts and the word offsets of their feature
     # rows (row i of the last run at offset+i*width), in tap order.
     def tap_sources = @taps
