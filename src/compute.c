@@ -505,7 +505,9 @@ static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    int sparse = c->region && !(c->region_count == 1 && c->region_ranges[0] == 0 && c->region_ranges[1] == c->bytes);
+    // Arenas in a region are always bound sparsely, so that the region's
+    // memory can be freed and replaced without touching the buffer.
+    int sparse = c->region != NULL;
     if (sparse)
         bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
@@ -516,12 +518,10 @@ static int allocate_local(Compute *c) {
         CitriRegion *r = c->region;
         if (!(req.memoryTypeBits & (1u << r->type)) || c->region_offset % req.alignment)
             return VK_ERROR_INITIALIZATION_FAILED;
-        if (!sparse) {
-            if (c->region_offset + req.size > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
-            CHECK(vkBindBufferMemory(c->device, c->local_buffer, r->memory, c->region_offset));
-            return VK_SUCCESS;
-        }
         VkDeviceSize shared = 0, end = 0;
+        // A range to the arena's end covers the buffer's rounded size.
+        if (c->region_ranges[2*c->region_count-2] + c->region_ranges[2*c->region_count-1] == c->bytes)
+            c->region_ranges[2*c->region_count-1] = req.size - c->region_ranges[2*c->region_count-2];
         for (uint32_t k = 0; k < c->region_count; ++k) {
             VkDeviceSize start = c->region_ranges[2*k], length = c->region_ranges[2*k+1];
             if (start < end || start % req.alignment || length % req.alignment || start + length > req.size)
@@ -532,10 +532,12 @@ static int allocate_local(Compute *c) {
         if (c->region_offset + shared > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
         // The arena's own memory holds the bytes around the ranges, in order.
         VkDeviceSize own = req.size - shared;
-        CHECK(check_budget(c, r->type, own));
-        VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = own, .memoryTypeIndex = r->type};
-        CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
+        if (own) {
+            CHECK(check_budget(c, r->type, own));
+            VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = own, .memoryTypeIndex = r->type};
+            CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
+        }
         VkSparseMemoryBind *binds = calloc(2*c->region_count + 1, sizeof(*binds));
         if (!binds) return VK_ERROR_OUT_OF_HOST_MEMORY;
         uint32_t n = 0;
