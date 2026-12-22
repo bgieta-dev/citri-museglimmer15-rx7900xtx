@@ -386,6 +386,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prompt_tiles(args) = ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
     def prompt_partial_stride(args) = args[6] * args[7] * prompt_tiles(args) * (args[5] + 2)
 
+    # The prompt rows whose attention partials one buffer holds at a time.
+    def prompt_partial_slots(stride)
+      slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, @batch)
+      matrix_prompt_attention? ? [slots / 16 * 16, 16].max : slots
+    end
+
     # The prompt parameters follow the arena's last reservation, so reserve
     # the prompt-only buffers before scheduling.
     def prepare_prompt_workspace
@@ -397,14 +403,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @gate_up_rows = {}
       @swiglu_stats = {}
       @verify_peaks = {}
-      @prompt_partials = {}
+      # Attention partials outlive this schedule's preparation: schedules
+      # with the same stride and slot count (the verification widths, all
+      # at sixteen slots) share them, as only one runs at a time. A buffer
+      # per width took 1.2 GiB more over the layer groups.
+      @prompt_partials ||= {}
       @dispatches.each do |kernel, _, args|
         next unless kernel.is_a?(Integer)
         if kernel == 1
           stride = prompt_partial_stride(args)
-          @prompt_partials[stride] ||= begin
-            slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, @batch)
-            slots = [slots / 16 * 16, 16].max if matrix_prompt_attention?
+          slots = prompt_partial_slots(stride)
+          @prompt_partials[[stride, slots]] ||= begin
             buffer = reserve(stride * slots)
             @strides[buffer] = stride
             @partial_slots[buffer] = slots
@@ -430,7 +439,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # positions, for as many tokens at a time as the partials allow.
     def schedule_prompt_attention(groups, args, heads, merge)
       tiles = prompt_tiles(args)
-      partial = @prompt_partials.fetch(prompt_partial_stride(args))
+      stride = prompt_partial_stride(args)
+      partial = @prompt_partials.fetch([stride, prompt_partial_slots(stride)])
       slots = @partial_slots.fetch(partial)
       if matrix_prompt_attention?
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
