@@ -114,6 +114,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @build = build
     end
 
+    # Without images (when the image encoder cannot fit).
+    def disable_images
+      @images = nil
+      @target&.set_images(nil, nil)
+    end
+
     # The VRAM that the image encoder could have, moving the drafter out.
     def room_for_images = Compute.vram_available(@gpu_index) + (@region && !@released ? @region.bytes : 0)
 
@@ -156,7 +162,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # memory (make_room).
       @region = if @share_drafter
                   SharedRegion.new(graphs, build.drafter)
-                elsif build.drafter && @images&.gpu?
+                elsif build.drafter && @images
                   SharedRegion.new([], build.drafter)
                 end
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
@@ -172,7 +178,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
       end
       @configuration = key
-      if @images&.gpu?
+      if @images
         @vram = VRAMCounter.new(Compute.pci_address(@target.context))
         @images.gpu_address = @vram.address
         @images.gate = method(:make_room)

@@ -28,39 +28,37 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def self.image?(id) = id.negative?
     def self.plain(ids) = ids.map { |id| id.negative? ? TOKEN : id }
 
-    # The GPU memory the encoder takes beside its weights (the file), with
-    # some room: buffers for the largest image (1,024 tokens), measured at
-    # 329 MiB with the pinned llama.cpp, and 9 MiB more for the weights.
+    # The GPU memory the encoder takes beside its weights (the file): the
+    # buffers for the largest image (1,024 tokens) and the Vulkan context,
+    # 338 MiB as measured with the pinned llama.cpp, and some room. They
+    # depend on the projector's architecture, not on its quantization.
     GPU_EXTRA = 400 * 2**20
-    # The projector shape that GPU_EXTRA was measured for.
-    GPU_SHAPE = {'projector_type' => 'muse-glimmer-1.5', 'image_size' => 896, 'patch_size' => 14,
-                 'spatial_merge_size' => 2, 'embedding_length' => 1536}.freeze
+    # Muse Glimmer 1.5's projector, whose GPU_EXTRA this is.
+    SHAPE = {'projector_type' => 'muse-glimmer-1.5', 'image_size' => 896, 'patch_size' => 14,
+             'spatial_merge_size' => 2, 'embedding_length' => 1536}.freeze
 
-    # The GPU memory that encoding mmproj takes there, or nil if its shape is
-    # not the one measured (it then encodes on the CPU).
-    def self.gpu_bytes(mmproj)
+    # Raises unless mmproj is a Muse Glimmer 1.5 vision projector.
+    def self.check(mmproj)
       meta = GGUF.new(mmproj).metadata
-      return unless GPU_SHAPE.all? { |key, value| meta["clip.vision.#{key}"] == value }
-      File.size(mmproj) + GPU_EXTRA
+      return if SHAPE.all? { |key, value| meta["clip.vision.#{key}"] == value }
+      raise ArgumentError, "#{File.basename(mmproj)} is not a Muse Glimmer 1.5 vision projector"
     end
 
-    # gpu: encode on a GPU if the projector's shape allows (see gpu_bytes).
-    # The encoder then opens there when an image is first encoded, after
-    # gate.call(gpu_bytes) makes room or raises, and close_gpu closes it.
-    # The CPU context, with the projector mapped from its file, tokenizes,
-    # and encodes when not on the GPU.
+    # Images encode on the GPU: the encoder opens there when an image is
+    # first encoded, after gate.call(gpu_bytes) makes room or raises, and
+    # close_gpu closes it. A CPU context, with the projector mapped from its
+    # file, only tokenizes.
     attr_reader :gpu_bytes
     attr_accessor :gate
 
-    def initialize(mmproj, vocab, width, threads: Etc.nprocessors, gpu: false)
+    def initialize(mmproj, vocab, width, threads: Etc.nprocessors)
+      self.class.check(mmproj)
       @mmproj, @vocab, @threads, @width = mmproj, vocab, threads, width
-      @gpu_bytes = self.class.gpu_bytes(mmproj) if gpu
+      @gpu_bytes = File.size(mmproj) + GPU_EXTRA
       @cpu = Vision.native_open(mmproj, vocab, width, threads, nil)
       @by_index = {}
       @lock = Mutex.new
     end
-
-    def gpu? = !!@gpu_bytes
 
     # The PCI address of the GPU to encode on.
     attr_writer :gpu_address
@@ -141,7 +139,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     def encoder
-      return @cpu unless @gpu_bytes
       return @gpu_handle if @gpu_handle
       raise 'the GPU to encode images on is not known yet' unless @gpu_address
       @gate&.call(@gpu_bytes)
