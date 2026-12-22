@@ -12,15 +12,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     WIDTH = 8
     CONFIDENCE = 0.35
 
-    # The graphs of one configuration (see bind) at a capacity: the verifier
-    # groups and the drafter, split for a shared region when share.
-    Build = Struct.new(:key, :capacity, :share, :graphs, :drafter) do
-      # The device memory they take: with a shared region, the groups' own
-      # memory, the region and the drafter's feature rings.
-      def bytes
-        total = graphs.sum(&:arena_bytes)
+    # The graphs of a capacity, but for the output head (which depends on
+    # the sampling settings): the verifier's layer groups and the drafter,
+    # split for a shared region when share.
+    Build = Struct.new(:capacity, :share, :body, :drafter) do
+      # The device memory they take with this head: with a shared region,
+      # the arenas' own memory, the region and the drafter's feature rings.
+      def bytes(head)
+        total = body.sum(&:arena_bytes) + head.arena_bytes
         return total + (drafter ? drafter.arena_bytes : 0) unless share
-        total + SharedRegion.extra_bytes(graphs, drafter) + drafter.ring_bytes
+        total + SharedRegion.extra_bytes(body, drafter) + drafter.ring_bytes
       end
     end
 
@@ -29,14 +30,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [candidates, sampling.presence_penalty, sampling.repetition_penalty]
     end
 
-    def self.build(model, draft_model, capacity, sampling, share: false)
-      key = configuration(sampling)
+    def self.build(model, draft_model, capacity, share: false)
       taps = draft_model ? draft_model.metadata.fetch('dflash.target_layers') : []
-      graphs = MuseVerifierGraph.groups(model, capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, candidates: key.first,
-                                        sampling: sampling, split_temporaries: share)
-      drafter = MuseDrafter.new(draft_model, model, capacity, sources: graphs.filter_map(&:tap)) if draft_model
-      Build.new(key, capacity, share, graphs, drafter)
+      body = MuseVerifierGraph.body(model, capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, split_temporaries: share)
+      drafter = MuseDrafter.new(draft_model, model, capacity, sources: body.filter_map(&:tap)) if draft_model
+      Build.new(capacity, share, body, drafter)
     end
+
+    # The settings with the largest output head that a request can ask for:
+    # the most candidates, and penalties (whose values do not change sizes).
+    WIDEST = Sampling.new(top_k: 64, presence_penalty: 1.0, repetition_penalty: 1.1)
+
+    def self.head(model, capacity, sampling)
+      MuseVerifierGraph.head(model, capacity, candidates: configuration(sampling).first, sampling: sampling)
+    end
+
+    # The memory of a build with the widest head, which the plan must fit.
+    def self.widest_bytes(model, build) = build.bytes(head(model, build.capacity, WIDEST))
 
     # Memory left free when the context size is chosen here: the driver's
     # and this process's allocations beside the arenas (about 32 MiB on an
@@ -45,23 +55,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Chosen context sizes are multiples of this, and at least this.
     STEP = 4096
 
-    # The graphs for the first request with these sampling settings, and how
-    # they were chosen: :resident (all of it fits), :shared (the drafter
-    # shares memory with prefill) or :reduced (sharing, at a smaller
-    # context than requested; only when not explicit). An explicit size
-    # gets no margin and is never reduced. Raises when nothing fits.
-    def self.plan(model, draft_model, sampling, requested, explicit:, available:)
+    # The graphs that fit with any request's sampling settings (bind adds
+    # the head), and how they were chosen: :resident (all of it fits),
+    # :shared (the drafter shares memory with prefill) or :reduced
+    # (sharing, at a smaller context than requested; only when not
+    # explicit). An explicit size gets no margin and is never reduced.
+    # Raises when nothing fits.
+    def self.plan(model, draft_model, requested, explicit:, available:)
       limit = explicit ? available : available-MARGIN
-      resident = build(model, draft_model, requested, sampling)
-      return [resident, :resident] if resident.bytes <= limit
-      top = draft_model ? build(model, draft_model, requested, sampling, share: true) : resident
-      return [top, :shared] if draft_model && top.bytes <= limit
-      largest = largest_fit(model, draft_model, sampling, requested, top, limit)
+      resident = build(model, draft_model, requested)
+      return [resident, :resident] if widest_bytes(model, resident) <= limit
+      top = draft_model ? build(model, draft_model, requested, share: true) : resident
+      return [top, :shared] if draft_model && widest_bytes(model, top) <= limit
+      largest = largest_fit(model, draft_model, requested, top, limit)
       mib = ->(bytes) { bytes / 2**20 }
       hint = draft_model ? ' (or pass --disable-draft)' : ''
       if explicit
         detail = largest ? "up to #{largest.capacity} tokens fit" : 'no context fits'
-        raise "GPU memory is full: a context of #{requested} tokens needs #{mib.(top.bytes)} MiB and " \
+        raise "GPU memory is full: a context of #{requested} tokens needs #{mib.(widest_bytes(model, top))} MiB and " \
               "#{mib.(available)} MiB are free; #{detail}#{hint}"
       end
       unless largest
@@ -73,17 +84,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The largest multiple of STEP below requested whose graphs fit in limit
     # bytes: first where the line through the sizes at STEP and at requested
     # (top) meets the limit, then down a step at a time.
-    def self.largest_fit(model, draft_model, sampling, requested, top, limit)
+    def self.largest_fit(model, draft_model, requested, top, limit)
       share = !!draft_model
       return if requested <= STEP
-      low = build(model, draft_model, STEP, sampling, share: share)
-      return unless low.bytes <= limit
-      per_token = (top.bytes-low.bytes).fdiv(requested-STEP)
-      capacity = per_token.positive? ? STEP + ((limit-low.bytes)/per_token).floor : requested
+      low = build(model, draft_model, STEP, share: share)
+      low_bytes, top_bytes = widest_bytes(model, low), widest_bytes(model, top)
+      return unless low_bytes <= limit
+      per_token = (top_bytes-low_bytes).fdiv(requested-STEP)
+      capacity = per_token.positive? ? STEP + ((limit-low_bytes)/per_token).floor : requested
       capacity = (capacity/STEP*STEP).clamp(STEP, requested-STEP)
       while capacity > STEP
-        candidate = build(model, draft_model, capacity, sampling, share: share)
-        return candidate if candidate.bytes <= limit
+        candidate = build(model, draft_model, capacity, share: share)
+        return candidate if widest_bytes(model, candidate) <= limit
         capacity -= STEP
       end
       low
@@ -92,7 +104,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # share_drafter: the drafter's arena and the target's prefill workspaces
     # share device memory (SharedRegion); the drafter's features then wait
     # in a ring until decoding. build: graphs (from build) for the first
-    # bind, if its configuration and capacity match.
+    # bind, if its capacity and sharing match.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
                    build: nil, **options)
       super(capacity, **options)
@@ -126,13 +138,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       release_graph
       @lifetime = Compute::Lifetime.new
       build, @build = @build, nil
-      unless build && build.key == key && build.capacity == @capacity && build.share == @share_drafter
-        build = self.class.build(@model, @draft_model, @capacity, sampling, share: @share_drafter)
+      unless build && build.capacity == @capacity && build.share == @share_drafter
+        build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter)
       end
-      @region = (SharedRegion.new(build.graphs, build.drafter) if @share_drafter)
+      graphs = build.body + [self.class.head(@model, @capacity, sampling)]
+      @region = (SharedRegion.new(graphs, build.drafter) if @share_drafter)
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
       MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, candidates: key.first, sampling: sampling,
-                        gpu_index: @gpu_index, lifetime: @lifetime, graphs: build.graphs, region: @region,
+                        gpu_index: @gpu_index, lifetime: @lifetime, graphs: graphs, region: @region,
                         ring: (window if @region)) do |target|
         @target = target
         target.set_images(@images, @image_token) if @images

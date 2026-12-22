@@ -94,15 +94,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   DEFAULT_CONTEXT = 262_144
 
-  # The graphs of the first request (MusePromptCache.plan), with a warning
+  # The graphs that fit any request (MusePromptCache.plan), with a warning
   # when the drafter shares GPU memory or the context is smaller than asked.
   def plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     draft_model = GGUF.new(draft) if draft
-    sampling = @defaults.for_generation(@vocab, [])
     available = Compute.vram_available(gpu_index)
-    build, how = MusePromptCache.plan(@model, draft_model, sampling, requested, explicit: explicit, available: available)
+    build, how = MusePromptCache.plan(@model, draft_model, requested, explicit: explicit, available: available)
     if share_drafter && !build.share
-      build = MusePromptCache.build(@model, draft_model, build.capacity, sampling, share: true)
+      build = MusePromptCache.build(@model, draft_model, build.capacity, share: true)
       how = :shared
     end
     case how

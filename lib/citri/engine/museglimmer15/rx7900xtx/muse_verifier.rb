@@ -16,12 +16,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
 
     def self.groups(model, capacity, taps:, batch:, candidates:, sampling:, split_temporaries: false)
+      body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries) +
+        [head(model, capacity, candidates: candidates, sampling: sampling)]
+    end
+
+    # The layer groups, which do not depend on the sampling settings.
+    def self.body(model, capacity, taps:, batch:, split_temporaries: false)
       count = model.metadata.fetch('muse-glimmer.block_count')
-      graphs = (0...count).step(LAYERS_PER_GROUP).map do |first|
+      (0...count).step(LAYERS_PER_GROUP).map do |first|
         new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch, taps: taps,
             split_temporaries: split_temporaries)
       end
-      graphs << new(model, [], capacity, batch: 8, logits: true, greedy: false, candidates: candidates, sampling: sampling)
+    end
+
+    # The output head for the sampling settings: candidates top-k pairs and
+    # the penalties.
+    def self.head(model, capacity, candidates:, sampling:)
+      new(model, [], capacity, batch: 8, logits: true, greedy: false, candidates: candidates, sampling: sampling)
     end
 
     def initialize(model, layers, capacity, taps: [], **kwargs)
