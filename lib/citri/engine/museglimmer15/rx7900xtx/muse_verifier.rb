@@ -141,7 +141,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # SharedRegion, region:). ring: positions of the feature ring that keeps
     # the taps' rows for a later injection (see ring_store).
     def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil, lifetime: nil, graphs: nil,
-                  region: nil, ring: nil)
+                  region: nil, ring: nil, head_lifetime: nil)
       graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
       lifetime&.defer { rows.close }
@@ -152,7 +152,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           graph = graphs.fetch(active.size)
           previous = [active.last[1], active.last[0].output] unless active.empty?
           graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: graph == graphs.last,
-                    lifetime: lifetime, region: region) do |ctx, arena, name|
+                    lifetime: (graph == graphs.last && head_lifetime) || lifetime, region: region) do |ctx, arena, name|
             bind.call(active + [[graph, ctx, arena]], name)
           end
         end
@@ -174,6 +174,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @history = [] if sampling&.penalties?
       @tokens = [] if track
       @position = 0
+    end
+
+    # A new output head (the last group) for other sampling settings, on the
+    # same layer groups; lifetime owns it.
+    def replace_head(graph, candidates, sampling, lifetime:, gpu_index: nil)
+      last, ctx, = @active[-2]
+      graph.run(resident: true, previous: [ctx, last.output], gpu_index: gpu_index, lifetime: lifetime) do |head, arena, _|
+        @active[-1] = [graph, head, arena]
+        @chain[-1] = head
+      end
+      @candidates = candidates
+      @history = (plain(@tokens.last(Sampling::HISTORY)) if sampling.penalties?)
     end
 
     def state_bytes = @active[0...-1].sum { |g, _, _| g.state_ranges.sum { |_, words| words*4 } }

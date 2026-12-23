@@ -153,19 +153,41 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def release_device
+      @head_lifetime&.close
       @lifetime&.close
-      @lifetime = nil
+      @head_lifetime = @lifetime = nil
+    end
+
+    # A head with more candidates also serves greedy requests: its first
+    # candidate is the argmax.
+    def serves?(key)
+      @configuration && key.drop(1) == @configuration.drop(1) && [1, @configuration.first].include?(key.first)
+    end
+
+    # Only the output head depends on the sampling settings: the layer
+    # groups, the drafter, the session and its checkpoints stay.
+    def replace_head(sampling, key)
+      @images&.close_gpu
+      graph = self.class.head(@model, @capacity, sampling)
+      @head_lifetime.close
+      @head_lifetime = Compute::Lifetime.new
+      @target.replace_head(graph, key.first, sampling, lifetime: @head_lifetime, gpu_index: @gpu_index)
+      @configuration = key
+    rescue StandardError
+      release_graph
+      raise
     end
 
     def bind(sampling, _prompt_tokens)
       key = self.class.configuration(sampling)
-      return if key == @configuration
-      park(@session_limit) if @target
+      return if serves?(key)
+      return replace_head(sampling, key) if @configuration
       # The new graphs allocate their memory anew, so the encoder gives it up.
       @images.close_gpu if @released
       @released = false
       release_graph
       @lifetime = Compute::Lifetime.new
+      @head_lifetime = Compute::Lifetime.new
       build, @build = @build, nil
       unless build && build.capacity == @capacity && build.share == @share_drafter
         build = self.class.build(@model, @draft_model, @capacity, share: @share_drafter)
@@ -181,7 +203,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                 end
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
       MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK, candidates: key.first, sampling: sampling,
-                        gpu_index: @gpu_index, lifetime: @lifetime, graphs: graphs, region: (@region if @share_drafter),
+                        gpu_index: @gpu_index, lifetime: @lifetime, head_lifetime: @head_lifetime, graphs: graphs,
+                        region: (@region if @share_drafter),
                         ring: (window if @share_drafter)) do |target|
         @target = target
         target.set_images(@images, @image_token) if @images
@@ -259,21 +282,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # A checkpoint at the stop holds the drafter's window. When the cache
       # has no room for one (--cache-size 0), only decode needs the window.
       tail = (state_bytes > @budget ? ids.size-1 : stop)-(window || 0)
+      # A client abort raises from advance_prompt, after the run's rows are
+      # injected: the session stays usable at the position reached.
       @target.prefill(ids.slice(pos, stop-pos), tails: true) do |first, n|
-        begin
-          timings&.advance_prompt(n)
-        rescue Cancelled
-          # The drafter may have skipped the prefix of this segment.
-          if @drafter
-            @target.rewind(0, nil)
-            @drafter.rewind(nil)
-            self.checkpoints = {}
-          end
-          raise
-        end
-        next unless @drafter
         from = [tail, first].max
-        @drafter.inject(from, from-first, first+n-from) if first+n > from
+        @drafter&.inject(from, from-first, first+n-from) if first+n > from
+        timings&.advance_prompt(n)
       end
     end
 
@@ -295,9 +309,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         begin
           timings&.advance_prompt(n)
         rescue Cancelled
-          @target.rewind(0, nil)
+          # The deferred features are incomplete: the drafter starts over.
           @drafter.rewind(nil)
-          self.checkpoints = {}
           raise
         end
         from = [tail, first].max
