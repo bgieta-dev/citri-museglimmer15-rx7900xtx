@@ -76,6 +76,20 @@ class MusePromptCacheTest < Minitest::Test
     cache&.close
   end
 
+  def test_a_rewritten_reply_restores_the_previous_prompt_end
+    cache = Engine.new(Target.new, Drafter.new)
+    ids = (0...10_000).to_a
+    run = lambda do |prompt|
+      cache.generate(prompt, 0, sampling: nil, seed: 1, reuse: true, key: 'a')
+      cache.cached_tokens
+    end
+    run.(ids.first(9000))
+    run.(ids)
+    assert_equal 8999, run.(ids.first(9100) + (20_000...20_500).to_a)
+  ensure
+    cache&.close
+  end
+
   def bound(settings)
     target = Target.new
     cache = Cache.new(nil, nil, 4096)

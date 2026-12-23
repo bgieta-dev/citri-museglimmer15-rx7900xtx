@@ -144,7 +144,28 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # so that a context the card cannot hold fails before the first request.
     def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
 
+    def generate(ids, limit, **options, &emit)
+      super
+    ensure
+      @previous_boundary = ids.size-1 if @checkpoints.key?(ids.size-1)
+    end
+
     private
+
+    # Besides the core's checkpoints, keep the one at the end of the previous
+    # prompt: a client that drops or rewrites the last reply diverges right
+    # after it, and would otherwise fall back up to SPACING tokens.
+    def checkpoint(position)
+      @pinned = @previous_boundary if @previous_boundary&.<(position) && @checkpoints.key?(@previous_boundary)
+      super
+    ensure
+      @pinned = nil
+    end
+
+    def checkpoints=(table)
+      table = table.merge(@pinned => @checkpoints.fetch(@pinned)).sort.to_h if @pinned && !table.key?(@pinned)
+      super(table)
+    end
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
     def begin_prompt
