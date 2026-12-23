@@ -4,6 +4,7 @@
 typedef struct Compute Compute;
 typedef struct CitriRegion CitriRegion;
 int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
+int citri_driver(int gpu_index, uint32_t *driver_id, uint32_t *version, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
 int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out);
 void citri_region_free(CitriRegion *r);
 int citri_region_release(CitriRegion *r);

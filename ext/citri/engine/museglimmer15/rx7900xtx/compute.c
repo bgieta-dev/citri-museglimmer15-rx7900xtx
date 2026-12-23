@@ -234,6 +234,15 @@ static VALUE r_vram_available(VALUE self, VALUE index) {
     return ULL2NUM(bytes);
 }
 
+static VALUE r_driver(VALUE self, VALUE index) {
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    uint32_t id, version;
+    int status = citri_driver(NIL_P(index) ? -1 : NUM2INT(index), &id, &version, error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return rb_ary_new_from_args(2, UINT2NUM(id), UINT2NUM(version));
+}
+
 static VALUE r_release_region(VALUE self, VALUE region) {
     return INT2NUM(citri_region_release(region_of(region)));
 }
@@ -473,6 +482,7 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "free_region", r_free_region, 1);
     rb_define_singleton_method(mod, "region_alignment", r_region_alignment, 1);
     rb_define_singleton_method(mod, "vram_available", r_vram_available, 1);
+    rb_define_singleton_method(mod, "driver", r_driver, 1);
     rb_define_singleton_method(mod, "release_region", r_release_region, 1);
     rb_define_singleton_method(mod, "acquire_region", r_acquire_region, 1);
     rb_define_singleton_method(mod, "pci_address", r_pci_address, 1);

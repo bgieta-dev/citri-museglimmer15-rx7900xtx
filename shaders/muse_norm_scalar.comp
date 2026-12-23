@@ -73,11 +73,10 @@ void main() {
     bool head=tid%32==0;
     // Every input loads first: the residual and the next norm's weight do
     // not wait for the branch's factor.
-    float v[MAX_PARTS], x[MAX_PARTS], nw[MAX_PARTS];
+    float v[MAX_PARTS], x[MAX_PARTS];
     [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
         uint i=min(1024*k+tid,p.width-1);
         x[k]=readf(residual+i);
-        nw[k]=norm_weight(i);
         if(p.branch!=0) v[k]=readf(branch+i);
     }
     float inv=0;
@@ -97,10 +96,18 @@ void main() {
         float y=x[k];
         if(p.branch!=0) y+=v[k]*inv;
         v[k]=y;
-        float ss=subgroupClusteredAdd(y*y,32), peak=subgroupClusteredMax(abs(y*nw[k]),32);
+        float ss=subgroupClusteredAdd(y*y,32), peak=subgroupClusteredMax(abs(y*norm_weight(min(1024*k+tid,p.width-1))),32);
         if(head && at<p.width) block_sum[at/32]=ss, block_peak[at/32]=peak;
     }
     barrier();
+    // Without qx, the unit is a residual addition: it writes the sum only.
+    if(p.qx==0) {
+        [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+            uint i=1024*k+tid;
+            if(i<p.width) w[sum+i]=floatBitsToUint(v[k]);
+        }
+        return;
+    }
     vec2 stats=reduce_blocks(blocks);
     float inverse=p.eps!=0 ? inversesqrt(stats.x/float(p.width)+uintBitsToFloat(p.eps)) : 1.0;
     float scale=half_rtne(max(inverse*stats.y/127.0,1.0/16777216.0))+poison;
@@ -110,7 +117,7 @@ void main() {
         // Whole Q8 blocks of 32 threads leave together.
         if(i>=p.width) break;
         if(p.sum!=0) w[sum+i]=floatBitsToUint(v[k]);
-        float y=v[k]*nw[k]*inverse;
+        float y=v[k]*norm_weight(i)*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int total=subgroupClusteredAdd(code,32);
         uint q=qx+(i/32)*10, bits=uint(code)&255u;
