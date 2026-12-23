@@ -1,13 +1,13 @@
 # Citri for Muse Glimmer 1.5
 
-Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **142.85 tokens/s** with DFlash2 on Python and **103.41** on English.
+Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **142.65 tokens/s** with DFlash2 on Python and **103.13** on English.
 
 Throughput in tokens/s with the frozen 65,024-token prompts (59,253 Muse Glimmer tokens) in the default 256K window.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 1,295.4 | 42.69 | 1,289.8 | 103.41 |
-| Python | 1,286.7 | 42.63 | 1,282.5 | 142.85 |
+| English | 1,289.7 | 42.43 | 1,280.5 | 103.13 |
+| Python | 1,292.7 | 42.47 | 1,281.7 | 142.65 |
 
 [Benchmarks](benchmark-muse-glimmer.md#stratas-frozen-prompts) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
 
@@ -46,4 +46,4 @@ rake
 citri -I lib --engine MuseGlimmer15/RX7900XTX --listen
 ```
 
-`-I lib` adds this checkout to the launcher's load path. `rake test` runs the tests. `bin/citri-engine` runs one generation with timings, for benchmarks and profiling, and `bin/citri-bench` uses it ([how to build and run them](benchmark-muse-glimmer.md#build-and-use)). `rake gem` builds the gem from the checkout.
+`-I lib` adds this checkout to the launcher's load path. `rake test` runs the tests. `bin/citri-bench` measures the engine on the prompts in `benchmarks/` ([how to build and run them](benchmark-muse-glimmer.md#build-and-use)). `rake gem` builds the gem from the checkout.

@@ -1,7 +1,9 @@
 require 'digest'
 require_relative 'base'
 require_relative 'core'
-require_relative 'muse_generation'
+require_relative 'muse_glimmer'
+require_relative 'muse_sampling'
+require_relative 'muse_speculative'
 require_relative 'shared_region'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -254,7 +256,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       window = self.window
       # Everything before this suffix falls out of the drafter's sliding window.
       @drafter.rewind(nil) if @drafter && stop-pos > window
-      tail = stop-(window || 0)
+      # A checkpoint at the stop holds the drafter's window. When the cache
+      # has no room for one (--cache-size 0), only decode needs the window.
+      tail = (state_bytes > @budget ? ids.size-1 : stop)-(window || 0)
       @target.prefill(ids.slice(pos, stop-pos), tails: true) do |first, n|
         begin
           timings&.advance_prompt(n)

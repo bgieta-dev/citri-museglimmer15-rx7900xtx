@@ -13,7 +13,7 @@ Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned ll
   --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
 ```
 
-`bin/citri-engine` takes the same model and sampling options for one generation with timings; `bin/citri-bench` runs it.
+`bin/citri-bench` times one completion through the engine that the server runs. It uses the installed `citri` gem, or a checkout of the core with `RUBYLIB=../citri/lib`.
 
 - Plain text on stdin becomes one user turn in the chat template's format. `--reasoning low|medium|high|xhigh` sets the reasoning strength (8, 32, 256 or 512; default xhigh). Temperature, top-p and top-k default to the GGUF's (1.0, 0.95 and 64).
 - `--draft` decodes with DFlash2 at width 8 and a 0.35 confidence cutoff, greedy or sampled.
@@ -24,25 +24,19 @@ Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned ll
 
 ## Strata's frozen prompts
 
-The README's figures, at `b0b6620`: each fresh process received one of Strata's frozen 65,024-token trial-zero prompts (see "Reproduce the IQ3_XXS results" in the Qwen4/RX7900XTX engine's benchmark.md) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes.
+The README's figures, with the kernels of `b0b6620`: each fresh process received one of Strata's frozen 65,024-token trial-zero prompts (see "Reproduce the IQ3_XXS results" in the Qwen4/RX7900XTX engine's benchmark.md) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes. `bin/citri-bench` runs the server's engine without its prompt cache (`--cache-size 0`); with the default cache, prefill also saves checkpoints for later turns and reads 2 to 3% lower (Python 1,259.6 tokens/s, and 1,245.0 with DFlash2).
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| English | 1,295.4 | 42.69 | 1,289.8 | 103.41 | 3.27 |
-| Python | 1,286.7 | 42.63 | 1,282.5 | 142.85 | 4.55 |
+| English | 1,289.7 | 42.43 | 1,280.5 | 103.13 | 3.27 |
+| Python | 1,292.7 | 42.47 | 1,281.7 | 142.65 | 4.55 |
 
-To reproduce, prepare `build/verifier/strata-english.prompt` and `strata-code.prompt` as in the Qwen4/RX7900XTX engine's benchmark.md, set `model` and `draft_gguf` to the Muse Glimmer target and drafter, and run:
+The prompts are in `benchmarks/strata/`, under Strata's MIT license. `bin/citri-bench` formats them with a fixed date in the system message, so they are the same every day. To reproduce:
 
 ```sh
-for kind in english code; do
-    ruby -Ilib -rcitri/engine/museglimmer15/rx7900xtx/muse_sampling -e '
-      m = Citri::Engine::MuseGlimmer15::RX7900XTX
-      text = File.binread(ARGV[1]).force_encoding("UTF-8")[/<\|im_start\|>user\n(.*)<\|im_end\|>\n<\|im_start\|>assistant/m, 1]
-      print m::MuseSampling.new(model: m::GGUF.new(ARGV[0]), reasoning: "low").format_prompt(text)
-    ' "$model" "build/verifier/strata-$kind.prompt" > "build/verifier/muse-strata-$kind.prompt" || exit 1
-    prompt=build/verifier/muse-strata-$kind.prompt
-    bin/citri-bench ordinary --model "$model" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-ordinary"
-    bin/citri-bench dflash --model "$model" --draft "$draft_gguf" --prompt "$prompt" --context-size 262144 --temperature 0 --limit 256 --label "muse-$kind-dflash"
+for prompt in english python; do
+    bin/citri-bench ordinary --prompt $prompt --label $prompt-ordinary
+    bin/citri-bench dflash --prompt $prompt --label $prompt-dflash
 done
 ```
 

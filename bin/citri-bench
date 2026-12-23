@@ -1,6 +1,8 @@
 #!/usr/bin/env ruby
 require 'optparse'
 require 'fileutils'
+require 'json'
+require 'tempfile'
 
 if ARGV == %w[memory --cu-split]
   exe = File.expand_path('../build/bench-cu-split',__dir__)
@@ -16,21 +18,19 @@ llama_bin = File.join(File.expand_path(ENV.fetch('LLAMA_BUILD', File.join(root, 
 options = { prompt: 'python' }
 parser = OptionParser.new do |o|
   o.banner = 'Usage: bin/citri-bench ordinary|dflash|llama [options], or bin/citri-bench memory [--cu-split | --wave32 --defer-neighbors]'
-  o.separator '  ordinary and dflash run bin/citri-engine; llama runs llama.cpp on the same model (rake reference).'
-  o.on('--context-size N', Integer, 'Context capacity in tokens (default 65536 for english and python, else 262144)') { |v| options[:context_size] = v }
+  o.separator '  ordinary and dflash run the engine that the server runs; llama runs llama.cpp on the same model (rake reference).'
+  o.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |v| options[:context_size] = v }
   o.on('--seed N', Integer, 'Sampling seed (default 42)') { |v| options[:seed] = v }
   o.on('--temperature N', Float, 'Sampling temperature (default 0 for english and python, else the GGUF default)') { |v| options[:temperature] = v }
   o.on('--top-p P', Float, 'Nucleus probability (default from the GGUF)') { |v| options[:top_p] = v }
   o.on('--top-k K', Integer, 'Candidate count (default from the GGUF)') { |v| options[:top_k] = v }
   o.on('--model FILE', 'Target GGUF (default: the meta:int4 preset from the Hugging Face cache)') { |v| options[:model] = File.expand_path(v) }
   o.on('--draft FILE', 'DFlash drafter GGUF (default: the one next to the model)') { |v| options[:draft] = File.expand_path(v) }
-  o.on('--prompt NAME_OR_FILE', "english, python (default; Strata's frozen prompts in Muse Glimmer's format) or a prompt file") { |v| options[:prompt] = v }
+  o.on('--prompt NAME_OR_FILE', "english, python (default; Strata's frozen prompts in Muse Glimmer's format) or a file with a complete raw prompt") { |v| options[:prompt] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens (default 256)') { |v| options[:limit] = v }
-  o.on('--profile MODE', %w[full last decode weights draft], 'Ordinary: full or last prefill batch, decode, or per-weight timings. DFlash2: full prefill or draft GPU timings') { |v| options[:profile] = v }
-  o.on('--dflash2-width N', '--draft-width N', %w[2 4 8], 'DFlash2 block width including the anchor (default 8)') { |v| options[:draft_width] = v }
-  o.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| options[:confidence] = v }
-  o.on('--prefill-batch N', '--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
-  o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
+  o.on('--profile MODE', %w[draft], "dflash: GPU timings of the twentieth round's draft and verification") { |v| options[:profile] = v }
+  o.on('--batch N', Integer, "llama: llama.cpp's prompt batch width") { |v| options[:batch] = v }
+  o.on('--label NAME', 'Save the output as NAME.txt and the log as NAME.log in build/iterate') { |v| options[:label] = v }
   o.on('--vram', 'Sample the RX 7900 XTX board-wide VRAM counter during the run') { options[:vram] = true }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
   o.on('-h', '--help') { puts o; exit }
@@ -40,11 +40,6 @@ begin
 rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
 end
-unless options[:model]
-  require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/models'
-  models = Citri::Engine::MuseGlimmer15::RX7900XTX::Models
-  options[:model] = models.resolve(models::DEFAULT, false, false, nil).first
-end
 mode = ARGV.shift
 abort parser.to_s unless %w[ordinary dflash llama].include?(mode) && ARGV.empty?
 name = options[:prompt]
@@ -52,59 +47,43 @@ frozen = %w[english python].include?(name)
 abort '--limit must be positive' if options[:limit] && !options[:limit].positive?
 abort '--expect requires --label' if options[:expect] && !options[:label]
 abort '--label must be a filename' if options[:label] && !options[:label].match?(/\A[\w-][\w.-]*\z/)
-abort 'DFlash2 options require dflash' if mode != 'dflash' && %i[draft draft_width confidence].any? { |key| options.key?(key) }
-prompt = frozen ? File.join(root, "build/verifier/muse-strata-#{name == 'python' ? 'code' : name}.prompt") : File.expand_path(name)
-env = {}
-# llama.cpp comparison processes use their own Vulkan device selection.
-env['MESA_VK_DEVICE_SELECT'] = '1002:744c!' if mode == 'llama'
-context_size = options.fetch(:context_size, frozen ? 65_536 : 262_144)
+abort '--draft and --profile require dflash' if mode != 'dflash' && (options[:draft] || options[:profile])
+abort '--batch requires llama' if mode != 'llama' && options[:batch]
+context_size = options.fetch(:context_size, 262_144)
 abort '--context-size must be positive' unless context_size.positive?
 temperature = options.fetch(:temperature, frozen ? 0 : nil)
 seed = options.fetch(:seed, 42)
-if (profile = options[:profile])
-  if (mode == 'ordinary' && %w[full last].include?(profile)) || (mode == 'dflash' && profile == 'full')
-    env['CITRI_PROFILE_PROMPT'] = profile
-  elsif mode == 'ordinary' && %w[decode weights].include?(profile)
-    env['CITRI_PROFILE_WEIGHTS'] = '1' if profile == 'weights'
-    env['CITRI_PROFILE'] = 'decode'
-  elsif mode == 'dflash' && profile == 'draft'
-    env['CITRI_PROFILE_DRAFT'] = '1'
-  else
-    abort "Unsupported --profile #{profile} for #{mode}. See --help for the available modes."
-  end
-end
 limit = options.fetch(:limit, 256)
+
+# The citri core is the installed gem, or the one on RUBYLIB.
+$LOAD_PATH.unshift(File.join(root, 'lib'))
+begin
+  require 'citri/engine/museglimmer15/rx7900xtx'
+  require 'citri/local_client'
+rescue LoadError => e
+  abort "#{e.message} (gem install citri, or set RUBYLIB to the lib directory of a checkout of the citri core)"
+end
+abort 'citri 0.1.4 or later is required' unless Citri::OpenAI::Timings.method_defined?(:record_drafts)
+Muse = Citri::Engine::MuseGlimmer15::RX7900XTX
+options[:model] ||= Muse::Models.resolve(Muse::Models::DEFAULT, false, false, nil).first
 draft = options.fetch(:draft, File.join(File.dirname(options[:model]), "dflash-#{File.basename(options[:model])}")) if mode == 'dflash'
-args = case mode
-       when 'ordinary', 'dflash'
-         # The benchmark prompts already contain the complete generation prefix.
-         cmd = ['bin/citri-engine', '--raw-prompt', '--model', options[:model], '--context-size', context_size.to_s,
-                '--max-output-tokens', limit.to_s, '--seed', seed.to_s,
-                '--min-p', '0', '--presence-penalty', '0', '--repetition-penalty', '1']
-         cmd.concat(['--temperature', temperature.to_s]) if temperature
-         cmd.concat(['--top-p', options[:top_p].to_s]) if options[:top_p]
-         cmd.concat(['--top-k', options[:top_k].to_s]) if options[:top_k]
-         cmd.concat(['--prefill-batch', options[:batch].to_s]) if options[:batch]
-         if mode == 'dflash'
-           cmd.concat(['--draft', draft])
-           cmd.concat(['--dflash2-width', options[:draft_width]]) if options[:draft_width]
-           cmd.concat(['--dflash2-confidence', options[:confidence].to_s]) if options.key?(:confidence)
-         end
-         cmd
-       when 'llama'
-         cmd = [File.join(llama_bin,'llama-completion'),'-m',options[:model],'-bf',prompt,
-                '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
-                '-c',context_size.to_s,'--min-p','0','--repeat-penalty','1','--seed',seed.to_s,'-n',limit.to_s,
-                '--no-warmup','--perf']
-         cmd.concat(['--temp', temperature.to_s]) if temperature
-         cmd.concat(['--top-p', options[:top_p].to_s]) if options[:top_p]
-         cmd.concat(['--top-k', options[:top_k].to_s]) if options[:top_k]
-         cmd.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
-         cmd
-       end
-files = [options[:model],prompt,options[:expect]]
-files << draft if draft
-files.compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
+
+# The frozen prompts run as one user turn at the lowest reasoning strength.
+# The system message states the current date, fixed here so that the prompt is
+# the same every day.
+PROMPT_DATE = '2026-12-20'
+source = frozen ? File.join(root, "benchmarks/strata/#{name == 'python' ? 'code' : name}-65024-r0.json") : File.expand_path(name)
+[options[:model], draft, source, options[:expect]].compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
+prompt = File.binread(source).force_encoding('UTF-8')
+if frozen
+  prompt = Muse::MuseSampling.new(model: Muse::GGUF.new(options[:model]), reasoning: 'low').format_prompt(JSON.parse(prompt).fetch('text'))
+  prompt.sub!(/^Current date: [0-9-]+\.$/, "Current date: #{PROMPT_DATE}.") or abort 'The prompt format states no date'
+end
+
+base = File.join(root, 'build/iterate', options[:label]) if options[:label]
+if options[:expect] && [base+'.txt',base+'.log'].any? { |f| File.exist?(f) && File.identical?(f,options[:expect]) }
+  abort 'Choose a different label to preserve the expected output file'
+end
 if options[:vram]
   card = Dir.glob('/sys/class/drm/card*/device/device').find do |path|
     path.match?(%r{/card[0-9]+/device/device$}) && File.read(path).strip == '0x744c'
@@ -127,22 +106,68 @@ if options[:vram]
   end
 end
 
-spawn_options = { chdir: root }
-spawn_options[:in] = prompt if %w[ordinary dflash].include?(mode)
-unless options[:label]
-  exit(system(env,*args,**spawn_options) ? 0 : 1) if options[:vram]
-  exec(env,*args,**spawn_options)
+if base
+  FileUtils.mkdir_p(File.dirname(base))
+  puts "Writing #{base}.txt and #{base}.log"
 end
-dir = File.join(root,'build/iterate')
-FileUtils.mkdir_p(dir)
-base = File.join(dir,options[:label])
-if options[:expect] && [base+'.txt',base+'.log'].any? { |f| File.exist?(f) && File.identical?(f,options[:expect]) }
-  abort 'Choose a different label to preserve the expected output file'
+
+if mode == 'llama'
+  ok = Tempfile.create('citri-bench') do |file|
+    file.binmode
+    file.write(prompt)
+    file.close
+    args = [File.join(llama_bin,'llama-completion'),'-m',options[:model],'-bf',file.path,
+            '--no-escape','-no-cnv','--no-display-prompt','--simple-io','--color','off','-ngl','99',
+            '-c',context_size.to_s,'--min-p','0','--repeat-penalty','1','--seed',seed.to_s,'-n',limit.to_s,
+            '--no-warmup','--perf']
+    args.concat(['--temp', temperature.to_s]) if temperature
+    args.concat(['--top-p', options[:top_p].to_s]) if options[:top_p]
+    args.concat(['--top-k', options[:top_k].to_s]) if options[:top_k]
+    args.concat(['-b',options[:batch].to_s,'-ub',options[:batch].to_s]) if options[:batch]
+    # llama.cpp uses its own Vulkan device selection.
+    system({'MESA_VK_DEVICE_SELECT' => '1002:744c!'}, *args, **(base ? {out: base+'.txt', err: base+'.log'} : {}))
+  end
+  abort "Benchmark failed.#{" See #{base}.log" if base}" unless ok
+  File.foreach(base+'.log', mode: 'rb') { |line| puts line if line.include?('eval time =') } if base
+else
+  ENV['CITRI_PROFILE'] = ENV['CITRI_PROFILE_DRAFT'] = '1' if options[:profile] == 'draft'
+  # The rounds and their times, which the server's timings do not carry.
+  rounds = nil
+  Muse::MuseDFlash.singleton_class.prepend(Module.new do
+    define_method(:decode) { |*args, &emit| rounds = super(*args, &emit) }
+  end)
+  request = {prompt: prompt, max_tokens: limit, seed: seed, temperature: temperature, top_p: options[:top_p], top_k: options[:top_k],
+             min_p: 0, presence_penalty: 0, repetition_penalty: 1, cache_prompt: false}.compact
+  terminal = $stderr.dup
+  $stderr.reopen(base+'.log', 'w') if base
+  engine = nil
+  begin
+    # No prompt cache: prefill then takes no checkpoints.
+    engine = Muse.new(model: options[:model], draft: draft || false, vision: false, context_size: context_size, cache_size: 0)
+    reply = Citri::LocalClient.new(engine).post('/v1/completions', request)
+  rescue StandardError => e
+    warn e.full_message(highlight: false)
+    terminal.puts "Benchmark failed. See #{base}.log" if base
+    exit 1
+  ensure
+    engine&.close
+  end
+  text = reply.dig('choices', 0, 'text')
+  base ? File.binwrite(base+'.txt', text) : $stdout.puts(text)
+  t = reply.fetch('timings')
+  results = ['prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [t['prompt_n'], t['prompt_ms']/1000, t['prompt_per_second']],
+             'decode %.2f emitted tokens/s after first token' % t['predicted_per_second']]
+  if rounds && rounds.first.positive?
+    count, emitted, proposed, accepted, elapsed = rounds
+    results << '%d rounds, %d/%d accepted, %.3f emitted tokens/round' % [count, accepted, proposed, (emitted-1).fdiv(count)]
+    elapsed.each { |step, seconds| results << '%.3f ms/round %s' % [seconds*1000/count, step] }
+  end
+  results.each { |line| warn line }
+  File.foreach(base+'.log', mode: 'rb') { |line| puts line if line.match?(/^(draft|verify \d+) GPU /) } if base
+  puts results if base
 end
-puts "Writing #{base}.txt and #{base}.log"
-abort "Benchmark failed. See #{base}.log" unless system(env,*args,**spawn_options,out:base+'.txt',err:base+'.log')
+
 if options[:expect]
   abort "Output differs from #{options[:expect]}" unless FileUtils.compare_file(base+'.txt',options[:expect])
   puts "Output matches #{options[:expect]}"
 end
-File.foreach(base+'.log', mode: "rb") { |line| puts line if line.start_with?('prefill GPU ', 'draft GPU ', 'segment ') || line.include?('eval time =') || line.match?(/^(first token|decode |dflash2 +[0-9]|prompt eval \d+ tokens|prompt \d+, first token|\d+ rounds,|[\d.]+ ms\/round|prefill +\d+ tokens)/) }
