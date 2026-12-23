@@ -101,25 +101,38 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       match = %r{\A\s*<atem:function_calls>\s*<atem:invoke name="([^"]*)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>\s*\z}m.match(text)
       return unless match
       name = unescape(match[1])
-      return unless (properties = @schemas[name])
-      args = {}
-      rest = match[2]
-      until rest.empty?
-        param = %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m.match(rest)
-        return unless param
-        key, val = unescape(param[1]), param[2]
-        schema = properties[key]
-        if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
-          begin
-            val = JSON.parse(val)
-          rescue JSON::ParserError
-            # Some schemas allow either strings or other JSON values.
-          end
-        end
-        args[key] = val
-        rest = param.post_match
+      return unless @schemas.key?(name)
+      args, rest = arguments(name, match[2], %r{\A<atem:parameter name="([^"]*)">(.*?)</atem:parameter>\s*}m)
+      function_call(name, args) if rest.empty?
+    end
+
+    QUOTED = %q{(?:"([^"]*)"|'([^']*)')}
+    INVOKE = /<\s*atem:\s*invoke\s+name\s*=\s*#{QUOTED}\s*>\s*/
+    INVOKE_END = %r{\A<\s*/\s*atem:\s*invoke\s*>}
+    PARAMETER = %r{\A<\s*atem:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem:\s*parameter\s*>\s*}m
+    BLOCK_TAG = %r{\s*<\s*/?\s*atem:\s*function_calls\s*>\s*}
+    # Any other tag, or the start of one at the end of the text.
+    OTHER_TAG = %r{<\s*/?\s*(?:atem:|(?:a(?:t(?:em?)?)?)?\z)}
+
+    # The function calls of a message to a tool recipient that parse_call
+    # refuses, and the text around them: several calls, spaces inside tags,
+    # single quotes, and names with a namespace that no tool has. Nil unless
+    # every call in the message is complete and names a known function, so
+    # that no call is lost and none runs with part of its arguments.
+    def parse_calls(text)
+      calls, around, rest = [], +'', text
+      while (invoke = INVOKE.match(rest))
+        around << invoke.pre_match
+        name = unescape(invoke[1] || invoke[2])
+        name = name.split('.').last unless @schemas.key?(name)
+        return unless @schemas.key?(name)
+        args, rest = arguments(name, invoke.post_match, PARAMETER)
+        return unless (closing = INVOKE_END.match(rest))
+        calls << function_call(name, args)
+        rest = closing.post_match
       end
-      {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: name, arguments: JSON.generate(args)}}
+      around = (around << rest).gsub(BLOCK_TAG, "\n").strip
+      [calls, around] unless calls.empty? || around.match?(OTHER_TAG)
     end
 
     # Python's json.dumps with its default separators, as the template's
@@ -134,6 +147,31 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     private
+
+    # The arguments that TEXT starts with, as PARAMETER matches them, and the
+    # text after them.
+    def arguments(name, text, parameter)
+      args = {}
+      while (param = parameter.match(text))
+        *key, val = param.captures
+        key = unescape(key.compact.first)
+        schema = @schemas.fetch(name)[key]
+        if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
+          begin
+            val = JSON.parse(val)
+          rescue JSON::ParserError
+            # Some schemas allow either strings or other JSON values.
+          end
+        end
+        args[key] = val
+        text = param.post_match
+      end
+      [args, text]
+    end
+
+    def function_call(name, args)
+      {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: name, arguments: JSON.generate(args)}}
+    end
 
     def checked(text)
       raise ArgumentError, 'expected text message content' unless text.is_a?(String)

@@ -54,14 +54,46 @@ class MuseChatTest < Minitest::Test
     assert_nil chat.parse_call('not a call')
   end
 
+  def invoke(name = 'get_weather', city = 'Paris')
+    %(<atem:invoke name="#{name}">\n<atem:parameter name="city">#{city}</atem:parameter>\n</atem:invoke>)
+  end
+
+  def block(*invokes) = "<atem:function_calls>\n#{invokes.join("\n")}\n</atem:function_calls>"
+
+  # Calls that parse_call refuses, from unimo-chan's #2.
+  def test_parse_calls_tolerates_other_formats
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', reasoning: 'low')
+    cities = ->(text) { calls, around = chat.parse_calls(text); [calls&.map { |c| JSON.parse(c.dig(:function, :arguments))['city'] }, around] }
+    {"Let me look.\n#{block(invoke)}\nDone." => [['Paris'], "Let me look.\n\nDone."],
+     block(invoke, invoke('get_weather', 'Rome')) => [%w[Paris Rome], ''],
+     block(invoke('functions.get_weather')) => [['Paris'], ''],
+     block(invoke).gsub('</atem:', '</atem: ') => [['Paris'], ''],
+     block(invoke).tr('"', "'") => [['Paris'], ''],
+     # A value may show the format itself.
+     block(invoke('get_weather', '<atem:invoke name="x">')) => [['<atem:invoke name="x">'], '']}.each do |text, expected|
+      assert_nil chat.parse_call(text) unless expected.first == ['<atem:invoke name="x">']
+      assert_equal expected, cities.(text), text
+    end
+    # Incomplete or unknown calls leave the whole message as text.
+    whole = block(invoke, invoke('get_weather', 'Rome'))
+    (1...whole.index('</atem:invoke>', whole.index('Rome'))).each do |n|
+      cut = whole[0, n]
+      calls, around = chat.parse_calls(cut)
+      # Only a cut right after the first call leaves a complete message.
+      assert_equal cut.match?(%r{</atem:invoke>\s*\z}) ? [1, ''] : [nil, nil], [calls&.size, around], cut
+    end
+    [block(invoke, invoke('other')), block(invoke, '<atem:invoke name="get_weather">junk</atem:invoke>'),
+     block(invoke, '<atem:invoke>'), 'not a call'].each { |text| assert_nil chat.parse_calls(text), text }
+  end
+
   # The server maps a Muse turn's messages to reasoning, content and calls.
   START, BODY, ENDING = 900, 901, 902
   PIECES = {START=>'<|start|>', BODY=>'<|message|>', ENDING=>'<|eom|>'}.freeze
 
-  def reply(tokens, pieces, tools: [])
+  def reply(tokens, pieces, tools: [], tolerant: false)
     server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
     {context_size: 4096, model_id: 'muse', reasoning: 'low', default_seed: 1, sampling_options: {}, specials: [],
-     message_start: START, message_body: BODY, message_end: ENDING, draft: nil}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
+     message_start: START, message_body: BODY, message_end: ENDING, draft: nil, tolerant_tool_calls: tolerant}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
     model = Struct.new(:metadata).new({'general.sampling.temp'=>1.0})
     server.instance_variable_set(:@model, model)
     cache = Struct.new(:cached_tokens).new(0)
@@ -90,5 +122,19 @@ class MuseChatTest < Minitest::Test
     assert_equal 'tool_calls', choice['finish_reason']
     choice = reply([0, BODY, 1, ENDING, START, 2, BODY, 3], [' to=self', 'think', 'assistant to=user', 'Done.'])
     assert_equal ['think', 'Done.', 'stop'], [*choice['message'].values_at('reasoning_content', 'content'), choice['finish_reason']]
+  end
+
+  def test_tolerant_tool_calls_are_an_option
+    body = "Two cities.\n#{block(invoke, invoke('get_weather', 'Rome'))}"
+    pieces = ['assistant to=get_weather', body]
+    choice = reply([0, BODY, 1], pieces, tools: [WEATHER])
+    assert_equal [body, nil, 'stop'], [*choice['message'].values_at('content', 'tool_calls'), choice['finish_reason']]
+    choice = reply([0, BODY, 1], pieces, tools: [WEATHER], tolerant: true)
+    calls = choice['message']['tool_calls']
+    assert_equal ['Two cities.', 'tool_calls'], [choice['message']['content'], choice['finish_reason']]
+    assert_equal %w[Paris Rome], calls.map { |c| JSON.parse(c.dig('function', 'arguments'))['city'] }
+    cut = body[0, body.index('Rome')+2]
+    choice = reply([0, BODY, 1], ['assistant to=get_weather', cut], tools: [WEATHER], tolerant: true)
+    assert_equal [cut, nil], choice['message'].values_at('content', 'tool_calls')
   end
 end
