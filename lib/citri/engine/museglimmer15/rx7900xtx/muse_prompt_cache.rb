@@ -404,7 +404,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @drafter&.inject(boundary, 0, 1, defer: true)
       timings&.finish_prompt
       if @drafter
-        _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, WIDTH, sampling, rng,
+        _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, ids, token, limit, @capacity, WIDTH, sampling, rng,
                                                      Random.new(seed ^ 0x85ebca6b), CONFIDENCE, &emit)
         timings&.record_drafts(drafted, accepted)
       else

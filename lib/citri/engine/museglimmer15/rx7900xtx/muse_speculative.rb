@@ -3,6 +3,7 @@ require_relative 'muse_verifier'
 require_relative 'muse_drafter'
 require_relative 'muse_sampling'
 require_relative 'dflash2'
+require_relative 'copy_draft'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Runs the Muse Glimmer drafter on the target's device. Committed rows
@@ -124,9 +125,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # drafter forecasts a block after each anchor, and the target verifies
   # the anchor and up to width-1 proposals in one pass. Yields each emitted
   # token, at most limit, and stops at an end-of-generation token. The
-  # anchor's deferred injection must be pending in the drafter.
+  # anchor's deferred injection must be pending in the drafter. A round whose
+  # tokens can be copied from the context (the prompt ids) skips the drafter.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence)
+    def self.decode(v, d, vocab, ids, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence)
+      copy = CopyDraft.new(ids)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
@@ -141,7 +144,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         sampling = sampling.after_token(anchor)
         pos = v.position
         t = clock.call
-        proposals = pos+width <= capacity ? DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence) : []
+        copy.push(anchor)
+        proposals = []
+        if pos+width <= capacity
+          proposals = copy.propose(width-1)
+          if proposals.empty?
+            proposals = DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence)
+          else
+            # The drafter still needs the last round's features.
+            d.flush_injection
+          end
+        end
         elapsed[:draft] += clock.call-t
         t = clock.call
         rows = v.verify([anchor]+proposals.map(&:first))
@@ -160,7 +173,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
         accepted += good
         proposed += proposals.size
-        proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
+        proposals.first(good).each { |id, _| copy.push(id); live = emit.call(id); break unless live }
         anchor = next_id
         live = emit.call(anchor) if live
       end
