@@ -2,87 +2,145 @@ require_relative 'base'
 require 'digest'
 require 'etc'
 require_relative 'native'
+require_relative 'gguf'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
-  # Images encoded with the model's mmproj. In a prompt, each image token has
-  # a negative ID that is unique per image and token, so that prompt reuse
-  # compares images by content. The model sees <|image_pad|> in their place.
+  # Images in prompts, encoded with the model's mmproj only when prefill
+  # reaches them. Each image token has a negative ID derived from the image's
+  # SHA-256, so the same image has the same IDs in every request (and across
+  # restarts), different images do not share them, and prompt reuse compares
+  # images by content. Where the model reads token embeddings, it gets the
+  # image's rows instead, and the penalty history sees <|patch|>.
+  #
+  # Nothing here keeps embeddings between requests: the session's K/V does.
+  # A request's image bytes are given to with while it generates, and its
+  # embeddings are dropped when it ends; the table keeps only each image's
+  # token positions (about 12 KB for 1,024 tokens), for the rotary positions.
   class Images
-    TOKEN = 248056 # <|image_pad|>
     SPAN = 1 << 16 # the most tokens one image may have
-    Image = Struct.new(:index, :embeddings, :positions, :n_pos, :count)
+    # Bits of the digest in an image's index: IDs stay within 64 bits.
+    INDEX_BITS = 46
+    # Images whose positions the table keeps; the oldest go first, and
+    # come back with the same IDs when a request sends them again.
+    POSITIONS_KEPT = 1024
+    Image = Struct.new(:index, :positions, :n_pos, :count, :embeddings)
 
-    def self.image?(id) = id.negative?
-    def self.plain(ids) = ids.map { |id| id.negative? ? TOKEN : id }
+    # The GPU memory the encoder takes beside its weights (the file): the
+    # buffers for the largest image (1,024 tokens) and the Vulkan context,
+    # 338 MiB as measured with the pinned llama.cpp, and some room. They
+    # depend on the projector's architecture, not on its quantization.
+    GPU_EXTRA = 400 * 2**20
+    # Muse Glimmer 1.5's projector, whose GPU_EXTRA this is.
+    SHAPE = {'projector_type' => 'muse-glimmer-1.5', 'image_size' => 896, 'patch_size' => 14,
+             'spatial_merge_size' => 2, 'embedding_length' => 1536}.freeze
 
-    def initialize(mmproj, vocab, width, threads: Etc.nprocessors, budget: 1024**3)
-      @mmproj, @vocab, @threads = mmproj, vocab, threads
-      # GPU mode: open the encoder only for the duration of an encode so
-      # the mmproj does not hold VRAM between image requests.
-      @gpu = !ENV["CITRI_VISION_GPU"].nil?
-      @handle = Vision.native_open(mmproj, vocab, width, threads) unless @gpu
-      @width, @budget = width, budget
-      @by_digest, @by_index = {}, {}
-      @next = 0
+    # Raises unless mmproj is a Muse Glimmer 1.5 vision projector.
+    def self.check(mmproj)
+      meta = GGUF.new(mmproj).metadata
+      return if SHAPE.all? { |key, value| meta["clip.vision.#{key}"] == value }
+      raise ArgumentError, "#{File.basename(mmproj)} is not a Muse Glimmer 1.5 vision projector"
+    end
+
+    # Images encode on the GPU: the encoder opens there when an image is
+    # first encoded, after gate.call(gpu_bytes) makes room or raises, and
+    # close_gpu closes it. A CPU context, with the projector mapped from its
+    # file, only tokenizes.
+    attr_reader :gpu_bytes
+    attr_accessor :gate
+
+    def initialize(mmproj, vocab, width, threads: Etc.nprocessors)
+      self.class.check(mmproj)
+      @mmproj, @vocab, @threads, @width = mmproj, vocab, threads, width
+      @gpu_bytes = File.size(mmproj) + GPU_EXTRA
+      @cpu = Vision.native_open(mmproj, vocab, width, threads, nil)
+      @by_index = {}
       @lock = Mutex.new
     end
 
-    def close
-      Vision.close(@handle) if @handle
-      @handle = nil
+    # The PCI address of the GPU to encode on.
+    attr_writer :gpu_address
+
+    # Whether the encoder is open on the GPU.
+    def gpu_open? = !!@gpu_handle
+
+    # Closes the encoder on the GPU (true if it was open).
+    def close_gpu
+      return false unless @gpu_handle
+      Vision.close(@gpu_handle)
+      @gpu_handle = nil
+      true
     end
 
-    # The token IDs that stand for an image, encoding it unless it is known.
+    def close
+      close_gpu
+      Vision.close(@cpu) if @cpu
+      @cpu = nil
+    end
+
+    # The image's index (see with) and the token IDs that stand for it.
+    # Tokenizing decodes and resizes the image; it does not encode it.
     def ids(bytes)
+      index = Digest::SHA256.digest(bytes).unpack1('Q>') >> (64-INDEX_BITS)
       image = @lock.synchronize do
-        digest = Digest::SHA256.digest(bytes)
-        @by_digest[digest] ||= begin
-          embeddings, positions, n_pos, = encode(bytes)
-          count = embeddings.bytesize / (@width*4)
+        # Most recently used last, so that the oldest go first.
+        known = @by_index.delete(index) || begin
+          positions, n_pos = Vision.tokenize(@cpu, bytes)
+          count = positions.bytesize / 12
           raise ArgumentError, 'image has too many tokens' if count >= SPAN
-          image = Image.new(@next, embeddings, positions.unpack('L*').each_slice(3).to_a, n_pos, count)
-          @next += 1
-          @by_index[image.index] = image
-          evict
-          image
+          Image.new(index, positions.unpack('L*').each_slice(3).to_a, n_pos, count)
         end
+        @by_index[index] = known
+        @by_index.delete(@by_index.first.first) while @by_index.size > POSITIONS_KEPT
+        known
       end
-      Array.new(image.count) { |i| -(1 + image.index*SPAN + i) }
+      [index, Array.new(image.count) { |i| -(1 + index*SPAN + i) }]
+    end
+
+    # Runs the block with a request's images ({index => bytes}, from ids)
+    # available to encode, and drops their embeddings afterwards.
+    def with(pending)
+      @pending = pending
+      yield
+    ensure
+      @pending = nil
+      @lock.synchronize { @by_index.each_value { |image| image.embeddings = nil } }
+    end
+
+    # Before prefilling ids from position from: encodes the images whose
+    # tokens are there and that are not encoded yet. Returns how many.
+    def encode(ids, from = 0)
+      indices = ids.drop(from).select(&:negative?).map { |id| (-id - 1) / SPAN }.uniq
+      todo = indices.map { |index| @by_index.fetch(index) { raise KeyError, 'the image is no longer known' } }
+                    .reject(&:embeddings)
+      todo.each do |image|
+        bytes = @pending&.[](image.index) or raise KeyError, 'the request did not send this image'
+        embeddings, = Vision.encode(encoder, bytes)
+        raise 'the encoder gave a different token count' unless embeddings.bytesize == image.count*@width*4
+        image.embeddings = embeddings
+      end
+      todo.size
     end
 
     def fetch(id)
       n = -id - 1
-      image = @by_index.fetch(n / SPAN) { raise KeyError, 'image is no longer cached' }
+      image = @by_index.fetch(n / SPAN) { raise KeyError, 'the image is no longer known' }
       [image, n % SPAN]
     end
 
-    # The embedding row of one image token.
+    # The embedding row of one image token (encode first).
     def row(id)
       image, i = fetch(id)
+      raise 'the image is not encoded' unless image.embeddings
       image.embeddings.byteslice(i*@width*4, @width*4)
     end
 
     private
 
-    def encode(bytes)
-      return Vision.encode(@handle, bytes) unless @gpu
-      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      handle = Vision.native_open(@mmproj, @vocab, @width, @threads)
-      begin
-        result = Vision.encode(handle, bytes)
-        warn format("citri vision-gpu encode: %.2f s", Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)
-        result
-      ensure
-        Vision.close(handle)
-      end
-    end
-
-    def evict
-      while @by_index.size > 1 && @by_index.sum { |_,image| image.embeddings.bytesize } > @budget
-        index, = @by_index.first
-        @by_index.delete(index)
-        @by_digest.delete_if { |_,image| image.index == index }
-      end
+    def encoder
+      return @gpu_handle if @gpu_handle
+      raise 'the GPU to encode images on is not known yet' unless @gpu_address
+      @gate&.call(@gpu_bytes)
+      @gpu_handle = Vision.native_open(@mmproj, @vocab, @width, @threads, @gpu_address)
     end
   end
 

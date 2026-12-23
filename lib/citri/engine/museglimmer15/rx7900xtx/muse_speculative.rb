@@ -13,50 +13,39 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   class MuseDraft
     # With a lifetime (the server's), the drafter outlives the block and can
     # save and restore its K/V rings.
-    def self.open(draft, target, capacity, verifier, lifetime: nil)
+    # graph: the MuseDrafter, when the caller built it (for a SharedRegion,
+    # region:).
+    def self.open(draft, target, capacity, verifier, lifetime: nil, graph: nil, region: nil)
       contexts, offsets = verifier.tap_sources.transpose
-      graph = MuseDrafter.new(draft, target, capacity, sources: offsets)
-      # The drafter arena is evictable: it may exceed the VRAM budget and
-      # is re-placed by reupload before decode (see allocate_local).
-      ENV['CITRI_EVICTABLE_ARENA'] = '1'
+      graph ||= MuseDrafter.new(draft, target, capacity, sources: offsets)
+      raise ArgumentError, "the drafter's sources are not the verifier's taps" unless graph.sources == offsets
       embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
       lifetime&.defer { embedding.close }
-      graph.run(resident: true, shared: contexts, lifetime: lifetime) do |ctx, arena, _|
+      graph.run(resident: true, shared: contexts, lifetime: lifetime, region: region) do |ctx, arena, _|
         yield new(graph, ctx, arena, embedding)
       end
     ensure
       embedding&.close unless lifetime
     end
 
-    def state_bytes = @graph.zero.sum { |_, words| words*4 }
+    def state_bytes = @graph.state_ranges.sum { |_, words| words*4 }
+
+    # The arena as uploaded, after another user of the shared region.
+    def restore_image = Compute.check(Compute.restore_image(@ctx))
 
     # The K/V rings after the committed rows, including a deferred set, as
-    # [ranges, nil] for the prompt cache. See MuseVerifier#begin_snapshot.
-    def begin_snapshot
+    # [ranges, nil] for the prompt cache.
+    def snapshot
       flush_injection
-      timing = ENV['CITRI_HOST_TIMING'] == '1'
-      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC) if timing
       Compute.check(Compute.run_chain([@ctx], 1, Compute::SAVE_STATE))
-      t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC) if timing
-      arena, zero = @arena, @graph.zero
-      lambda do
-        result = [Compute.read_state(arena, zero), nil]
-        if timing
-          warn format('citri snapshot drafter: gpu-copy %.1f ms, read_state %.1f ms, %.1f MB',
-                      (t1-t0)*1000, (Process.clock_gettime(Process::CLOCK_MONOTONIC)-t1)*1000,
-                      result.first.sum(&:bytesize)/1e6)
-        end
-        result
-      end
+      [Compute.read_state(@arena, @graph.state_ranges), nil]
     end
-
-    def snapshot = begin_snapshot.call
 
     # Rings from a snapshot, or cleared (nil): a cleared drafter sees no
     # context until rows are injected again.
     def rewind(snapshot)
       @pending = nil
-      Compute.write_state(@arena, @graph.zero, snapshot&.first)
+      Compute.write_state(@arena, @graph.state_ranges, snapshot&.first)
       Compute.check(Compute.run_chain([@ctx], 1, Compute::LOAD_STATE))
     end
 
@@ -94,13 +83,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # as dflash2.comp's lattice rows: sixteen candidates and 256 scores per
     # proposal row.
     attr_reader :seconds
-    def reupload
-      ENV['CITRI_RESIDENT_BYTES'] = '0'
-      ENV['CITRI_EVICTABLE_ARENA'] = '1'
-      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      Compute.check(Compute.touch_local(@ctx))
-      warn format('citri reupload: %.1f ms', (Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)*1000)
-    end
 
     def lattice(pos, anchor)
       @seconds ||= Hash.new(0.0)
@@ -219,7 +201,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           prefill_seconds = clock-ready
           row = v.step(ids.last)
           d.inject(ids.size-1, 0, 1, defer: true)
-          d.reupload
           anchor = sampling.sample(row, rng)
           first = clock
           rounds, emitted, proposed, accepted, elapsed = MuseDFlash.decode(v, d, vocab, anchor, limit, capacity, width, sampling,

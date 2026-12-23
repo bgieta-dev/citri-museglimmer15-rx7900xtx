@@ -396,15 +396,31 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # that enough workgroups share the work; shorter ones pad to 16 rows.
     FULL_SPLIT = Integer(ENV.fetch('CITRI_FULL_SPLIT', '8192'))
     SHORT_SPLITS = 32
+    # A full cache longer than FULL_SPLITS fixed splits (262,144 positions)
+    # splits the positions a batch has written instead, as short batches do:
+    # fixed splits there would mostly be empty, and their partials would
+    # leave room for fewer prompt rows per pass.
+    FULL_SPLITS = 32
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
+    def written_splits?(args) = args[10].zero? && @batch > 16 && matrix_prompt_attention? &&
+                                (@capacity + FULL_SPLIT - 1) / FULL_SPLIT > FULL_SPLITS
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
       return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch <= 16
       return args[10] unless args[10].zero?
       matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
     end
-    def prompt_tiles(args) = ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
+    def prompt_tiles(args)
+      return FULL_SPLITS if written_splits?(args)
+      ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
+    end
     def prompt_partial_stride(args) = args[6] * args[7] * prompt_tiles(args) * (args[5] + 2)
+
+    # The prompt rows whose attention partials one buffer holds at a time.
+    def prompt_partial_slots(stride)
+      slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, @batch)
+      matrix_prompt_attention? ? [slots / 16 * 16, 16].max : slots
+    end
 
     # The prompt parameters follow the arena's last reservation, so reserve
     # the prompt-only buffers before scheduling.
@@ -417,18 +433,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @gate_up_rows = {}
       @swiglu_stats = {}
       @verify_peaks = {}
-      # Attention partials are shared across schedules with the same stride
-      # and slot count (the verification widths all use sixteen slots):
-      # reserving a fresh buffer per width inflates the resident arena by
-      # ~15 MiB per width on a 256k context, which pushes the drafter out
-      # of VRAM on a 20GB card.
+      # Attention partials outlive this schedule's preparation: schedules
+      # with the same stride and slot count (the verification widths, all
+      # at sixteen slots) share them, as only one runs at a time. A buffer
+      # per width took 1.2 GiB more over the layer groups.
       @prompt_partials ||= {}
       @dispatches.each do |kernel, _, args|
         next unless kernel.is_a?(Integer)
         if kernel == 1
           stride = prompt_partial_stride(args)
-          slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, @batch)
-          slots = [slots / 16 * 16, 16].max if matrix_prompt_attention?
+          slots = prompt_partial_slots(stride)
           @prompt_partials[[stride, slots]] ||= begin
             buffer = reserve(stride * slots)
             @strides[buffer] = stride
@@ -456,9 +470,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def schedule_prompt_attention(groups, args, heads, merge)
       tiles = prompt_tiles(args)
       stride = prompt_partial_stride(args)
-      slots = (PROMPT_PARTIAL_BYTES / (stride * 4)).clamp(1, @batch)
-      slots = [slots / 16 * 16, 16].max if matrix_prompt_attention?
-      partial = @prompt_partials.fetch([stride, slots])
+      partial = @prompt_partials.fetch([stride, prompt_partial_slots(stride)])
       slots = @partial_slots.fetch(partial)
       if matrix_prompt_attention?
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
@@ -469,8 +481,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         kernel = prompt_kernel(@batch <= 16 ? "#{kernel}_short" : kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
-        if @batch <= 16
-          # Short batches size their splits from the batch's last position.
+        if @batch <= 16 || written_splits?(args)
+          # Short batches, and long full caches, size their splits from the
+          # batch's last position.
           split = 0
           collect[7], collect[11], collect[12], collect[13] = 1, 1, pos+@batch-1, ring
         elsif ring.zero? && ENV['CITRI_DYNAMIC_SPLIT'] == '1'

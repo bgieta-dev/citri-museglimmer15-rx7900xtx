@@ -11,13 +11,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     attr_writer :storage_bytes
     protected attr_reader :weights
 
-    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
+    # split_temporaries: decode and verification (up to SPLIT_ROWS rows) get
+    # their own placement of the batch-local temporaries, so that the
+    # batch-wide one (prefill_temporaries) only serves the prefill schedule.
+    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0,
+                   split_temporaries: false)
       @model = model
+      @split_temporaries = split_temporaries
       @owner, @region_start = owner, start
       @words = start
       @batch = batch
       @strides = {}
       @temporary = {}
+      @temporary_rows = {}
       @next_temporary = TEMP_BASE
       @partial_slots = {}
       @matrix_partials = {}
@@ -61,7 +67,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    attr_reader :zero
+    attr_reader :zero, :temporaries_base
+
+    # Words first...last that another arena of the shared region overwrites
+    # (see SharedRegion): the state there is scratch that needs no saving.
+    attr_accessor :shared_spans
+
+    # The state ranges that snapshots save and restore.
+    def state_ranges
+      return @zero unless @shared_spans
+      @zero.reject do |offset, words|
+        @shared_spans.any? do |first, last|
+          inside = offset >= first && offset+words <= last
+          raise 'state straddles a shared span' if !inside && offset < last && offset+words > first
+          inside
+        end
+      end
+    end
 
     def kv_bytes(tokens)
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
@@ -90,8 +112,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # shared: contexts on the same device whose arenas the shaders read at
-    # bindings 1, 2, ... (the first one's device is used).
-    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [])
+    # bindings 1, 2, ... (the first one's device is used). region: a
+    # SharedRegion that places part or all of this arena (resident only).
+    def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [],
+            region: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       ENV['CITRI_RESIDENT_BYTES'] = @batch >= 64 && @resident_words ? (@resident_words * 4).to_s : '0'
       ENV['CITRI_SCRATCH_OFFSET'] = @batch >= 64 && @scratch_base ? (@scratch_base * 4).to_s : '0'
@@ -140,7 +164,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
+          region&.place(self, ctx, lifetime)
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
+          region&.keep(self, ctx)
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback
@@ -149,7 +175,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
             @kv_scratch = [offset, [1024**2, @capacity*stride].min]
             ranges << @kv_scratch
           end
-          arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? @zero : []))
+          arena = Compute::TransferArena.new(ctx,ranges + extra_transfer_ranges + (lifetime ? state_ranges : []))
           Compute.link(ctx, previous.first, @input * 4, previous.last * 4, input_width * 4) if previous
           inputs = [[@position * 4, 4]] + extra_inputs.map { |addr, words| [addr * 4, words * 4] }
           inputs.unshift([@input * 4, input_width * 4]) unless previous
@@ -174,7 +200,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           Compute.check(Compute.finish(ctx))
         end
         record_extra_schedules(ctx, previous, readback) if resident
-        Compute.record_state_transfers(ctx, @zero) if lifetime
+        Compute.record_state_transfers(ctx, state_ranges) if lifetime
         yield ctx, arena, name
       end
     end
@@ -291,6 +317,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if @batch >= 64
         offset = @next_temporary
         @temporary[offset] = words * rows
+        @temporary_rows[offset] = rows
         @next_temporary += words * rows
         raise RangeError, 'temporary layout exceeds uint32' if @next_temporary >= 2**32
       else

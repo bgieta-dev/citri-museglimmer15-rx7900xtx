@@ -11,7 +11,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def self.valid_options
     {
       '-m, --model SPEC' => "#{Models::DEFAULT} or unsloth:UD-QUANT (#{Models::UNSLOTH_QUANTS.join(', ')}), downloaded from the Hugging Face Hub, or a local GGUF (default #{Models::DEFAULT})",
-      '--context-size N' => 'Context capacity in tokens (default 262144)',
+      '--context-size N' => 'Context capacity in tokens (default 262144, or less to fit in GPU memory)',
       '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
       '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
       '--disable-draft' => 'Decode without a drafter',
@@ -38,10 +38,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   # Options arrive as strings from the command line; Ruby callers may pass
   # numbers and symbols.
-  def initialize(model: Models::DEFAULT, context_size: 262_144, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
+  # share_drafter: true makes the drafter share GPU memory with prefill even
+  # when everything fits (for tests).
+  def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
-                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096)
-    @context_size = integer('context-size', context_size)
+                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
+                 share_drafter: false)
+    explicit = !context_size.nil?
+    @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
     model, draft, mmproj = Models.resolve(model, draft, vision, mmproj)
@@ -69,7 +73,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @model = GGUF.new(model)
     raise ArgumentError, 'expected a muse-glimmer checkpoint' unless @model.metadata['general.architecture'] == 'muse-glimmer'
     maximum = @model.metadata.fetch('muse-glimmer.context_length')
-    raise ArgumentError, "context size must be between 1 and #{maximum}" unless @context_size.between?(1, maximum)
+    raise ArgumentError, "context size must be between 1 and #{maximum}" if explicit && !@context_size.between?(1, maximum)
+    requested = explicit ? @context_size : [DEFAULT_CONTEXT, maximum].min
     @defaults = MuseSampling.new(model: @model, draft: draft, **@sampling_options)
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
@@ -79,10 +84,48 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
+    build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
+    @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
-                                 ram_mib: budget, storage: storage, images: @images, image_token: @image_token)
+                                 ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
+                                 share_drafter: build.share, build: build)
     @cache.allocate(@defaults)
+    if @images && (room = @cache.room_for_images) < @images.gpu_bytes
+      @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
+                    "#{room / 2**20} MiB can be made free"
+      warn "warning: #{@vision_off}"
+      @cache.disable_images
+      @images.close
+      @images = nil
+    end
   end
+
+  DEFAULT_CONTEXT = 262_144
+
+  # The graphs that fit any request (MusePromptCache.plan), with a warning
+  # when the drafter shares GPU memory or the context is smaller than asked.
+  def plan_memory(draft, gpu_index, requested, explicit, share_drafter)
+    draft_model = GGUF.new(draft) if draft
+    available = Compute.vram_available(gpu_index)
+    build, how = MusePromptCache.plan(@model, draft_model, requested, explicit: explicit, available: available)
+    if share_drafter && !build.share
+      build = MusePromptCache.build(@model, draft_model, build.capacity, share: true)
+      how = :shared
+    end
+    case how
+    when :shared
+      warn "warning: the drafter shares GPU memory with prefill to fit a context of #{build.capacity} tokens; " \
+           'first tokens come about 0.2 s later'
+    when :reduced
+      warn "warning: the context is #{build.capacity} tokens, not #{requested}, to fit in GPU memory " \
+           "(#{available / 2**20} MiB free)#{'; the drafter shares GPU memory with prefill' if build.share}"
+    end
+    build
+  end
+  private :plan_memory
+
+  # The prompt cache, for the core's session files (POST /slots).
+  def prompt_cache = @cache
 
   def close
     @cache&.close
@@ -101,7 +144,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
        presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
   end
 
-  Prepared = Struct.new(:ids, :sampling, :conversation) do
+  # images: the request's image bytes by index (Images#ids), encoded only
+  # if prefill reaches them.
+  Prepared = Struct.new(:ids, :sampling, :conversation, :images) do
     def prompt_tokens = ids.size
   end
 
@@ -120,8 +165,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
     ids = request.chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
-    ids = with_images(ids, conversation.images) if request.chat
-    Prepared.new(ids, sampling, conversation)
+    ids, images = with_images(ids, conversation.images) if request.chat
+    Prepared.new(ids, sampling, conversation, images || {})
   end
 
   # A Muse Glimmer turn is a series of messages, each a header naming its
@@ -156,7 +201,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       output&.finish
       output = nil
     end
-    reason = catch(:stop) do
+    reason = with_images_of(prepared) { catch(:stop) do
       @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse, key: request.cache_key,
                       timings: timings) do |id|
         timings.record_token
@@ -187,7 +232,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       else
         'stop'
       end
-    end
+    end }
     [reason, @cache.cached_tokens]
   end
 
@@ -200,11 +245,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   end
 
   # Each <|patch|> of an image part becomes that image's tokens.
+  # Returns the IDs with each image's tokens in place of its marker, and the
+  # images' bytes by index. Images are only tokenized here; the prompt cache
+  # encodes those that prefill reaches.
   def with_images(ids, images)
-    return ids if images.empty?
-    raise ArgumentError, 'images need a server started with --mmproj' unless @images
+    return [ids, {}] if images.empty?
+    raise ArgumentError, @vision_off || 'images need a server started with --mmproj' unless @images
     raise ArgumentError, 'image markers do not match the images' unless ids.count(@image_token) == images.size
-    expanded = images.map { |bytes| @images.ids(bytes) }
-    ids.flat_map { |id| id == @image_token ? expanded.shift : id }
+    pending = {}
+    expanded = images.map do |bytes|
+      index, tokens = @images.ids(bytes)
+      pending[index] = bytes
+      tokens
+    end
+    [ids.flat_map { |id| id == @image_token ? expanded.shift : id }, pending]
+  end
+
+  def with_images_of(prepared, &generation)
+    return yield unless @images
+    @images.with(prepared.images, &generation)
   end
 end

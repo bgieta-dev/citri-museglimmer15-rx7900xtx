@@ -13,8 +13,7 @@ end
 
 root = File.expand_path('..', __dir__)
 llama_bin = File.join(File.expand_path(ENV.fetch('LLAMA_BUILD', File.join(root, 'build/llama-vulkan'))), 'bin')
-models = File.expand_path('~/tmp/models/Muse-Glimmer-1.5-30B')
-options = { model: File.join(models, 'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'), prompt: 'python' }
+options = { prompt: 'python' }
 parser = OptionParser.new do |o|
   o.banner = 'Usage: bin/citri-bench ordinary|dflash|llama [options], or bin/citri-bench memory [--cu-split | --wave32 --defer-neighbors]'
   o.separator '  ordinary and dflash run bin/citri-engine; llama runs llama.cpp on the same model (rake reference).'
@@ -23,7 +22,7 @@ parser = OptionParser.new do |o|
   o.on('--temperature N', Float, 'Sampling temperature (default 0 for english and python, else the GGUF default)') { |v| options[:temperature] = v }
   o.on('--top-p P', Float, 'Nucleus probability (default from the GGUF)') { |v| options[:top_p] = v }
   o.on('--top-k K', Integer, 'Candidate count (default from the GGUF)') { |v| options[:top_k] = v }
-  o.on('--model FILE', 'Target GGUF') { |v| options[:model] = File.expand_path(v) }
+  o.on('--model FILE', 'Target GGUF (default: the meta:int4 preset from the Hugging Face cache)') { |v| options[:model] = File.expand_path(v) }
   o.on('--draft FILE', 'DFlash drafter GGUF (default: the one next to the model)') { |v| options[:draft] = File.expand_path(v) }
   o.on('--prompt NAME_OR_FILE', "english, python (default; Strata's frozen prompts in Muse Glimmer's format) or a prompt file") { |v| options[:prompt] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens (default 256)') { |v| options[:limit] = v }
@@ -40,6 +39,11 @@ begin
   parser.parse!
 rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{parser}"
+end
+unless options[:model]
+  require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/models'
+  models = Citri::Engine::MuseGlimmer15::RX7900XTX::Models
+  options[:model] = models.resolve(models::DEFAULT, false, false, nil).first
 end
 mode = ARGV.shift
 abort parser.to_s unless %w[ordinary dflash llama].include?(mode) && ARGV.empty?
