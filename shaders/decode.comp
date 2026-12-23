@@ -161,21 +161,6 @@ void rope_norm() {
     float ss=0;
     for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
-    if(p.j==0) {
-        for(uint b=lane*2;b<dim;b+=128) {
-            float x0=readf(base+b)*readf(p.b+b)*inv;
-            float x1=b+1<dim ? readf(base+b+1)*readf(p.b+b+1)*inv : 0.0;
-            if(b<rot) {
-                float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(b/2)/float(rot));
-                float c=cos(theta), sn=sin(theta);
-                float y0=x0*c-x1*sn, y1=x1*c+x0*sn;
-                x0=y0; x1=y1;
-            }
-            put(p.c+row*dim+b,x0);
-            if(b+1<dim) put(p.c+row*dim+b+1,x1);
-        }
-        return;
-    }
     for(uint t=lane;t<dim;t+=64) {
         float x=readf(base+t)*readf(p.b+t)*inv;
         if(t<rot) {
@@ -324,11 +309,8 @@ void attention_long() {
         }
     }
 }
-// Op 13's merge for prompt batches: one workgroup per head covers all
-// channels. The per-split softmax factors are computed once into shared
-// memory (every lane used to recompute exp() for each of its channels).
-// Arguments as op 13.
-shared float merge_factors[64];
+// Op 13's merge for prompt batches, which have few splits: one workgroup
+// per head covers all channels without barriers. Arguments as op 13.
 void merge_head() {
     uint dim=p.d, head=row, pos=w[p.e];
     if(pos<p.h) return;
@@ -339,27 +321,16 @@ void merge_head() {
     }
     uint count=min(p.f,(pos-p.h)/size+1), stride=dim+2;
     uint base=p.a+head*p.f*stride;
-    if(count>64) {
-        float mx=-1.0/0.0;
-        for(uint i=0;i<count;i++) mx=max(mx,readf(base+i*stride+dim));
-        float denom=0;
-        for(uint i=0;i<count;i++) denom+=exp(readf(base+i*stride+dim)-mx)*readf(base+i*stride+dim+1);
-        for(uint channel=lane;channel<dim;channel+=64) {
-            float acc=0;
-            for(uint i=0;i<count;i++) acc+=exp(readf(base+i*stride+dim)-mx)*readf(base+i*stride+channel);
-            put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
-        }
-        return;
-    }
-    float m=lane<count ? readf(base+lane*stride+dim) : -1.0/0.0;
-    float mx=subgroupMax(m);
-    float factor=lane<count ? exp(m-mx) : 0.0;
-    merge_factors[lane]=factor;
-    float denom=subgroupAdd(lane<count ? factor*readf(base+lane*stride+dim+1) : 0.0);
-    barrier();
+    float mx=-1.0/0.0;
+    for(uint i=0;i<count;i++) mx=max(mx,readf(base+i*stride+dim));
+    float denom=0;
+    for(uint i=0;i<count;i++) denom+=exp(readf(base+i*stride+dim)-mx)*readf(base+i*stride+dim+1);
     for(uint channel=lane;channel<dim;channel+=64) {
         float acc=0;
-        for(uint i=0;i<count;i++) acc+=merge_factors[i]*readf(base+i*stride+channel);
+        for(uint i=0;i<count;i++) {
+            uint at=base+i*stride;
+            acc+=exp(readf(at+dim)-mx)*readf(at+channel);
+        }
         put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
     }
 }
@@ -444,9 +415,6 @@ void block_convolution() {
     put(p.d+idx,v);
 }
 float max64(float x) {
-#ifdef SUBGROUP_SUM
-    return subgroupMax(x);
-#else
     scratch[lane]=x;
     barrier();
     for(uint s=32;s>0;s/=2) {
@@ -456,7 +424,6 @@ float max64(float x) {
     float peak=scratch[0];
     barrier();
     return peak;
-#endif
 }
 // Round to FP16 precision with ties to even (packHalf2x16 may round otherwise).
 float half_rtne(float v) {

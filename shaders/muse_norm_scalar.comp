@@ -27,9 +27,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params { uint branch,branch_weight,residual,sum,norm_weight,qx,post_eps,eps,width,
     branch_stride,residual_stride,sum_stride,qx_stride; } p;
 uint branch, residual, sum, qx;
-#ifndef MAX_PARTS
 #define MAX_PARTS 8
-#endif
 #define MAX_BLOCKS 256
 shared float block_sum[MAX_BLOCKS], block_peak[MAX_BLOCKS];
 

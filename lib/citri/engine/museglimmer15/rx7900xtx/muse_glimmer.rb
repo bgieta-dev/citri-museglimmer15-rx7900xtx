@@ -272,7 +272,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # writes them to a prompt-only buffer, which the op 30 after op 26
       # reads instead.
       if (stats_op = swiglu_stats_op(shader, op_args))
-        stats = @swiglu_stats.fetch([rows, @batch >= 64])
+        stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
         tile_rows, tile_tokens = shader == 'muse_matrix_int8' ? [TILE_ROWS/2, TILE_TOKENS] : [64, 128]
@@ -281,7 +281,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
       end
-      gate, up = @gate_up_rows.fetch([rows, @batch >= 64])
+      gate, up = @gate_up_rows.fetch(rows)
       [[gate, args[4]], [up, args[5]]].each do |out, weight|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
@@ -335,7 +335,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # maximum, which the workgroups combine with an atomic maximum; op 34
       # then quantizes from it, and the projection that reads the result
       # clears it for the next layer.
-      peaks = @verify_peaks.fetch([rows, @batch >= 64])
+      peaks = @verify_peaks.fetch(rows)
       params[10] = peaks
       @prompt_dispatches << [prompt_kernel(rows_kernel || 'muse_verify_swiglu', [first, 0]), params.pack('L16'), rows/8, 1]
       @fused_stats[stats_op[2].object_id] = [stats_op[2][6], peaks, :peak]
@@ -352,13 +352,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           @redirected_stats = nil
           @peak_of[qx] = peaks
           prompt_op(0, groups, [34, x, b, factor, norm_weight, peaks, qx] + [0]*9, first, count)
-          return
-        end
-        if @redirected_stats && width > 8192
-          @redirected_stats = nil
-          kernel = prompt_kernel('muse_quant_wide')
-          params = [0, 0, x + first * @strides.fetch(x), 0, 0, qx + first * @strides.fetch(qx), 0, 0, width, 0, @strides.fetch(x), 0, @strides.fetch(qx)]
-          @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), 1, count]
           return
         end
         prompt_op(0, 1, [30, stats, scale, blocks, eps, width] + [0]*10, first, count)
@@ -449,11 +442,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           route = projection_route(*@variants.key(kernel), args)
           if route == :verify
             # Zero at setup; muse_verify_int8 clears them after each use.
-            @verify_peaks[[rows, @batch >= 64]] ||= reserve(64*@batch).tap { |b| @strides[b] = 64; @zero << [b, 64*@batch] }
+            @verify_peaks[rows] ||= reserve(64*@batch).tap { |b| @strides[b] = 64; @zero << [b, 64*@batch] }
           elsif route.is_a?(String) && swiglu_stats_op(route, args)
-            @swiglu_stats[[rows, @batch >= 64]] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
+            @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
           elsif route.is_a?(String)
-            @gate_up_rows[[rows, @batch >= 64]] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
+            @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
           end
         end
       end
