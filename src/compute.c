@@ -65,6 +65,7 @@ struct Compute {
     VkCommandPool commands;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
     VkQueryPool timers;
+    VkEvent pace;
     float timestamp_ns;
     uint32_t timed_dispatches;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -75,6 +76,7 @@ void citri_free(Compute *c) {
     if (c->device) {
         vkDeviceWaitIdle(c->device);
         vkDestroyQueryPool(c->device, c->timers, NULL);
+        vkDestroyEvent(c->device, c->pace, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
         for (uint32_t i = 0; i < c->pipeline_count; ++i)
@@ -461,6 +463,8 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
         c->profile_mode = modes[width[0] - '2'];
     }
+    VkEventCreateInfo event = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    CHECK(vkCreateEvent(c->device, &event, NULL, &c->pace));
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
     if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -501,6 +505,10 @@ static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], 
     vkCmdPushConstants(c->cmd, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, params);
     vkCmdDispatch(c->cmd, groups, batch, depth);
     if (join) barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    // An end-of-pipe event that nothing waits for. On RDNA3 with RADV 25.2.8
+    // decode and verification run 8-9% faster with it, same outputs; why
+    // has not been identified.
+    vkCmdSetEvent(c->cmd, c->pace, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches++ + 1);
 }
 
