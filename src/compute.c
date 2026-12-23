@@ -281,6 +281,30 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
     return rc;
 }
 
+// The Vulkan driver of the GPU citri_create would select: its VkDriverId
+// and driverVersion (for Mesa, VK_MAKE_API_VERSION(0, major, minor, patch)).
+int citri_driver(int gpu_index, uint32_t *driver_id, uint32_t *version, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
+    error[0] = 0;
+    *driver_id = *version = 0;
+    VkInstance instance;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkResult rc = vkCreateInstance(&info, NULL, &instance);
+    if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    rc = select_gpu(instance, gpu_index, &gpu, &props, error);
+    if (rc == VK_SUCCESS) {
+        VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+        vkGetPhysicalDeviceProperties2(gpu, &props2);
+        *driver_id = driver.driverID;
+        *version = props2.properties.driverVersion;
+    }
+    vkDestroyInstance(instance, NULL);
+    return rc;
+}
+
 int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));

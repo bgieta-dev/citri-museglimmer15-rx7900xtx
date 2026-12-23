@@ -152,6 +152,19 @@ void main() {
 
     // Check the element layout: accumulator element i of lane l is row
     // 2i+l/16 and column l%16; B element e of lane l is row e, column l%16.
+    for(uint i=gl_LocalInvocationIndex;i<256;i+=32*WAVES) layout_probe[i]=float16_t(i);
+    barrier();
+    bool expected;
+    {
+        MAT(float16_t,gl_MatrixUseAccumulator) index;
+        MAT(float16_t,gl_MatrixUseB) bindex;
+        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bindex,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=index.length()==8 && bindex.length()==16;
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
+        for(uint e=0;e<16 && ok;e++) ok=uint(bindex[e])==e*16+lane%16;
+        expected=subgroupAll(ok);
+    }
     barrier();
 
     MAT(float16_t,gl_MatrixUseB) query[8];
@@ -279,7 +292,7 @@ void main() {
     // Accumulator element i of tile d is channel 16d+2i+half_row.
     uint stride=p.heads*p.splits*(DIM+2);
     uint dst=p.partial+(token0+column_token-p.first)*stride+(head*p.splits+split)*(DIM+2);
-    float poison=0.0;
+    float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
     [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++)
         values[dst+16*d+2*i+half_row]=acc[d][i]+poison;
     if(half_row==0) {

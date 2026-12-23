@@ -100,6 +100,7 @@ void main() {
         if(head && at<p.width) block_sum[at/32]=ss, block_peak[at/32]=peak;
     }
     barrier();
+    // Without qx, the unit is a residual addition: it writes the sum only.
     if(p.qx==0) {
         [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
             uint i=1024*k+tid;

@@ -21,7 +21,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                 else
                   shader || 'projection'
                 end
-        if ENV['CITRI_PROFILE_WEIGHTS']=='1' && %w[tile_prompt qwen4_verify_partial projection muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu qwen4_backbone_wmma].include?(label)
+        if ENV['CITRI_PROFILE_WEIGHTS']=='1' && %w[tile_prompt qwen4_verify_partial projection muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 qwen4_backbone_wmma].include?(label)
           @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,"#{t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')} #{t.type} #{t.dims.first(2).join('x')}"] }
           names = params.unpack('L16')[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset,'?') }
           label = "#{label} #{names.join('+')}"
