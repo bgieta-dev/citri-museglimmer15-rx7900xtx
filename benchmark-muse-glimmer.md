@@ -1,6 +1,6 @@
 # Citri with Muse Glimmer 1.5 on the RX 7900 XTX
 
-These measurements were taken on the `muse-glimmer` branch, from which this engine repository was split, on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
+These measurements were taken on the `muse-glimmer` branch, from which this engine repository was split, on one Radeon RX 7900 XTX (24 GB) with Meta's Muse Glimmer 1.5 30B in INT4 (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.69 GB), its DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) and its vision projector (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`), with Mesa 25.2.8 (RADV, Ubuntu 24.04's package), glslc from shaderc 2023.8 and Linux 6.11 (see "Mesa versions" below for newer Mesa). The model's own data types run throughout: int8 activations with one scale per token, INT4 weights with one scale and offset per 256, BF16 sliding-window K/V and 4-bit full-attention K/V.
 
 ## Build and use
 
@@ -24,12 +24,12 @@ Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned ll
 
 ## Strata's frozen prompts
 
-The README's figures, at `7253c99`: each fresh process received one of Strata's frozen 65,024-token trial-zero prompts (see "Reproduce the IQ3_XXS results" in the Qwen4/RX7900XTX engine's benchmark.md) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes.
+The README's figures, at `b0b6620`: each fresh process received one of Strata's frozen 65,024-token trial-zero prompts (see "Reproduce the IQ3_XXS results" in the Qwen4/RX7900XTX engine's benchmark.md) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| English | 1,154.3 | 42.90 | 1,148.6 | 103.71 | 3.27 |
-| Python | 1,145.3 | 42.92 | 1,147.5 | 143.24 | 4.55 |
+| English | 1,295.4 | 42.69 | 1,289.8 | 103.41 | 3.27 |
+| Python | 1,286.7 | 42.63 | 1,282.5 | 142.85 | 4.55 |
 
 To reproduce, prepare `build/verifier/strata-english.prompt` and `strata-code.prompt` as in the Qwen4/RX7900XTX engine's benchmark.md, set `model` and `draft_gguf` to the Muse Glimmer target and drafter, and run:
 
@@ -48,7 +48,7 @@ done
 
 ## The server
 
-With the drafter, the projector and the default 262,144-token context, the server used 22.8 GiB of VRAM. A short chat decoded at 202 tokens/s and an image question at 136. A 93,008-token document question prefilled at 1,014 tokens/s (the CLI reaches 1,025 on the same prompt, with or without the drafter) and decoded at 148. The follow-up turn reused 93,094 cached tokens and processed the new turn in 131 ms. A raw completion matched the CLI's greedy output byte for byte from a fresh session, from the cache, and after another session had parked it, with RAM and with file checkpoints; without the drafter it matched the CLI's plain decode.
+At `b0b6620`, with the drafter, the projector and the default 262,144-token context, the server used 20.4 GiB of VRAM after startup and 22.1 GiB after its first image, when it allocates the image encoder. A short chat ("What is 17*23?") decoded at 200 tokens/s and an image question at 142, after a 473-token prefill in 425 ms. A question about a 93,008-token document (this file's predecessor, twice) prefilled at 1,152 tokens/s and decoded at 118: its answer took 154 tokens, with 116 of 219 drafted tokens accepted, where at `7253c99` it took 85 tokens at 148 tokens/s, so DFlash2's rate here follows the output. The follow-up turn reused 93,163 cached tokens, processed the new turn in 177 ms and decoded at 130 (138 at `7253c99`). At `7253c99`, a raw completion matched the CLI's greedy output byte for byte from a fresh session, from the cache, and after another session had parked it, with RAM and with file checkpoints; without the drafter it matched the CLI's plain decode.
 
 ## Muse Glimmer 1.5 DFlash2 on the RX 7900 XTX
 
@@ -206,7 +206,21 @@ llama.cpp's Vulkan backend (upstream `a5377922f`, `llama-bench -dev Vulkan1 -fa 
 - `9edf4eb` prompt batches merge attention splits per head (6.6 → 1.9 ms per batch).
 - `3d2250d` the projection loop unrolls by group (VALU per group 668 → 455).
 
-Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches already overlap), 64-row tiles, token-adjacent workgroup order, a two-way K split (+6% on `ffn_down` alone), 512-column raw staging with coalesced fetch (building the int8 A operand element by element costs four `v_perm` per matrix instruction), a shared-memory double buffer with one barrier per stage, `ACO_DEBUG=nosched`, stripping `MakePointerVisible` from `coopMatLoad` (about 1%), exp2 in the softmax (1–2%, not bit-identical), skipping settled rescales, 16 waves per attention workgroup (all sixteen query heads of a K/V head share each staged chunk: 3.763 → 4.086 ms per full layer at 20K, 10.07 → 11.13 ms at 60K, a sliding layer 0.415 → 0.532 ms; at 240 VGPRs a WGP then holds one workgroup, 16 waves instead of 24), balanced dequantization tasks (VALU 1,003 → 854 per chunk, no time change) and prefetching the next chunk's cache words (256 VGPRs, five waves).
+Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches already overlap), 64-row tiles (with Mesa 25.2; see "Mesa versions"), token-adjacent workgroup order, a two-way K split (+6% on `ffn_down` alone), 512-column raw staging with coalesced fetch (building the int8 A operand element by element costs four `v_perm` per matrix instruction), a shared-memory double buffer with one barrier per stage, `ACO_DEBUG=nosched`, stripping `MakePointerVisible` from `coopMatLoad` (about 1%), exp2 in the softmax (1–2%, not bit-identical), skipping settled rescales, 16 waves per attention workgroup (all sixteen query heads of a K/V head share each staged chunk: 3.763 → 4.086 ms per full layer at 20K, 10.07 → 11.13 ms at 60K, a sliding layer 0.415 → 0.532 ms; at 240 VGPRs a WGP then holds one workgroup, 16 waves instead of 24), balanced dequantization tasks (VALU 1,003 → 854 per chunk, no time change) and prefetching the next chunk's cache words (256 VGPRs, five waves).
+
+### Mesa versions
+
+From Mesa 25.3, RADV runs compute shaders that use shared memory in CU mode instead of WGP mode ([`dd2f34c7772`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/dd2f34c7772), "radv: use CU mode when LDS is used"), and its compiler also handles the staging options from #2 well. The two favour different int8 matrix kernels: before 25.3, the 128-row tile is the faster; from 25.3, the 64-row tile with `FETCHOPT`, `FETCHFIRST` and `BANKSWIZ`. So the engine builds both (`muse_matrix_int8` and `muse_matrix_swiglu`, and their `_64` variants) and picks one at startup from the Vulkan driver's ID and version (`MuseGlimmer.cu_mode?`, read through `Compute.driver`). In CU mode, prompt batches of more than 16 tokens also build their attention queries in registers (the `_short` kernels), which was 2.0% faster there and 1.1% slower before 25.3.
+
+Python prefill at 65,536 tokens of context (`bin/citri-bench ordinary --prompt python`), with each kernel alone and with the engine at `b0b6620` (which adds the prompt batches' norm units); 25.3.0 was built from source and 26.2.4 ran in an Ubuntu 26.04 container, on the same card:
+
+| Mesa | 128-row tile | 64-row tile | Engine at `b0b6620` |
+| --- | ---: | ---: | ---: |
+| 25.2.8 | 1,308 | 879 | 1,320.5 |
+| 25.3.0 | 1,167 | 1,181 | 1,201.2 |
+| 26.2.4 | 1,171 | 1,192 | 1,225.3 |
+
+Outputs are identical between the tiles and to the previous kernel on each driver, and decode is unchanged. Even with the faster kernel, prefill is 7–9% slower with Mesa 25.3 and later than with 25.2.8 on this card.
 
 ### Next
 

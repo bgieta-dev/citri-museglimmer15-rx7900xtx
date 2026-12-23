@@ -1,13 +1,13 @@
 # Citri for Muse Glimmer 1.5
 
-Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **143.24 tokens/s** with DFlash2 on Python and **103.71** on English.
+Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **142.85 tokens/s** with DFlash2 on Python and **103.41** on English.
 
 Throughput in tokens/s with the frozen 65,024-token prompts (59,253 Muse Glimmer tokens) in the default 256K window.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 1,154.3 | 42.90 | 1,148.6 | 103.71 |
-| Python | 1,145.3 | 42.92 | 1,147.5 | 143.24 |
+| English | 1,295.4 | 42.69 | 1,289.8 | 103.41 |
+| Python | 1,286.7 | 42.63 | 1,282.5 | 142.85 |
 
 [Benchmarks](benchmark-muse-glimmer.md#stratas-frozen-prompts) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
 
@@ -30,7 +30,7 @@ The gem brings in the `citri` gem and fetches the llama.cpp commit it pins. `cit
 - DFlash2 speculative decoding and image input are on by default. `--disable-draft` and `--disable-vision` turn them off; `--draft FILE` and `--mmproj FILE` use local files.
 - `--listen 9000` or `--listen HOST:PORT` choose another address. Without `--listen`, the prompt on stdin is sent as one user message; the answer goes to stdout and the reasoning to stderr.
 - The server renders chats with the model's own template, returns its reasoning and tool calls, and keeps sessions in the prompt cache.
-- The default context is 262,144 tokens. With the drafter and the projector the server uses 22.8 GiB of VRAM.
+- The default context is 262,144 tokens. With the drafter and the projector the server uses 20.4 GiB of VRAM after startup, and 22.1 GiB once it has encoded an image.
 - `citri --engine MuseGlimmer15/RX7900XTX --help` lists the engine's options.
 
 ## Building Manually
