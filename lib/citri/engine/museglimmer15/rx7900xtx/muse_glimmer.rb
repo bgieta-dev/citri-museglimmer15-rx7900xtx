@@ -20,7 +20,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Sliding-window caches hold this many positions beyond the window, so
     # that rows written ahead (verification, prompt batches) overwrite none of
     # the positions an earlier row still sees.
-    RING_SLACK = (ENV["CITRI_RING_SLACK"] || 512).to_i
+    RING_SLACK = 512
 
     # Prompt attention tiles cover this many positions.
     PROMPT_TILE = 2048
@@ -79,8 +79,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # share the GPU with the others.
     # The int8 matrix tile (64x128, see shaders.mk); the FP16 matrix
     # kernels keep their 128x128 tile.
-    TILE_ROWS = (ENV['CITRI_TILE_ROWS'] || 64).to_i
-    TILE_TOKENS = (ENV['CITRI_TILE_TOKENS'] || 128).to_i
+    TILE_ROWS = 64
+    TILE_TOKENS = 128
     PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
@@ -159,7 +159,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
-    def prompt_attention_waves = Integer(ENV.fetch("CITRI_ATTN_WAVES", "8"))
+    def prompt_attention_waves = 8
     def prompt_attention_kernel = 'muse_prompt_attention'
     def noncausal? = false
 
@@ -169,7 +169,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Op 10 reads the residual, the weighted branch and the branch's RMS factor.
     # Op 10 reads the residual, the weighted branch and the branch's RMS
     # factor; the head ops read and write their own rows.
-    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 35 => [1,2,3,4,6], 36 => [1,2,3,5,6], 34 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5,10], 33 => [1,2,3,5,6,10],
+    HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 34 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5], 33 => [1,2,3,5,6,10],
                     28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
@@ -354,17 +354,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           prompt_op(0, groups, [34, x, b, factor, norm_weight, peaks, qx] + [0]*9, first, count)
           return
         end
-        if ENV["CITRI_QUANT_WIDE"] != "0" && @redirected_stats && width > 8192
+        if @redirected_stats && width > 8192
           @redirected_stats = nil
           kernel = prompt_kernel('muse_quant_wide')
           params = [0, 0, x + first * @strides.fetch(x), 0, 0, qx + first * @strides.fetch(qx), 0, 0, width, 0, @strides.fetch(x), 0, @strides.fetch(qx)]
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), 1, count]
-          return
-        end
-        if ENV["CITRI_FUSE33"] == "1"
-          stats = @redirected_stats[1] if @redirected_stats
-          @redirected_stats = nil
-          super(0, groups, [33, x, b, factor, norm_weight, stats, qx, blocks, eps, width, scale] + [0]*5, first, count)
           return
         end
         prompt_op(0, 1, [30, stats, scale, blocks, eps, width] + [0]*10, first, count)
@@ -394,7 +388,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # a full cache in splits of FULL_SPLIT slots. Batches of up to 16 rows
     # (verification, the drafter's block) split the cache about 16 ways, so
     # that enough workgroups share the work; shorter ones pad to 16 rows.
-    FULL_SPLIT = Integer(ENV.fetch('CITRI_FULL_SPLIT', '8192'))
+    FULL_SPLIT = 8192
     SHORT_SPLITS = 32
     # A full cache longer than FULL_SPLITS fixed splits (262,144 positions)
     # splits the positions a batch has written instead, as short batches do:
@@ -486,13 +480,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           # batch's last position.
           split = 0
           collect[7], collect[11], collect[12], collect[13] = 1, 1, pos+@batch-1, ring
-        elsif ring.zero? && ENV['CITRI_DYNAMIC_SPLIT'] == '1'
-          # Full-cache prompt batches: divide the written prefix among all
-          # splits instead of fixed 8192-slot splits, most of which are
-          # empty (and idle) at moderate contexts. The merge (op 31) sizes
-          # its splits the same way via collect[11..13].
-          split = 0
-          collect[11], collect[12], collect[13] = 1, pos+@batch-1, ring
         end
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
@@ -503,8 +490,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           # Op 31 merges a head's few splits in one workgroup. Short batches
           # (verification, the drafter) split 16 ways and keep op 13.
           if collect[0] == 13 && @batch > 16
-            collect[10] = @quantized[collect[3]] if ENV["CITRI_MERGE_QUANT"] == "1" && @quantized[collect[3]]
-            prompt_op(0, ENV["CITRI_MERGE2"] == "1" ? heads_total/2 : heads_total, [31, *collect.drop(1)], first, count)
+            prompt_op(0, heads_total, [31, *collect.drop(1)], first, count)
           else
             prompt_op(0, heads, collect, first, count)
           end
@@ -579,7 +565,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       first, branch_x, branch_weight = @branch_ops[b] if branch
       if first && @dispatches[-4].equal?(first) && @emb <= NORM_UNIT_WIDTH
         @norm_units << [first, @dispatches.last, 4, [branch_x, branch_weight, x, h, norm_weight, qx, bits(POST_NORM_EPS), @eps, @emb]]
-      elsif !branch && @emb <= NORM_UNIT_WIDTH && ENV["CITRI_NORM_NOBRANCH"] != "0"
+      elsif !branch && @emb <= NORM_UNIT_WIDTH
         @norm_units << [@dispatches[-2], @dispatches.last, 2, [0, 0, x, 0, norm_weight, qx, 0, @eps, @emb]]
       end
       [branch ? h : x, qx]
@@ -621,13 +607,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Verification windows and the drafter's block run the norm units too.
     def prompt_operations
-      return super unless @batch.between?(2, 16) || (@batch >= 64 && ENV["CITRI_PROMPT_NORM"] != "0")
-      seq = fuse_norm_units(super, rows: @batch)
-      if @batch >= 64 && ENV["CITRI_MERGE_QUANT"] == "1"
-        qxs = @dispatches.select { |k, _, a| k == 0 && a[0] == 13 }.map { |_, _, a| @quantized[a[3]] }.compact
-        seq = seq.reject { |op| op[0] == :direct && qxs.include?(op[2][1].unpack("L16")[5]) }
-      end
-      seq
+      return super unless @batch.between?(2, 16) || @batch >= 64
+      fuse_norm_units(super, rows: @batch)
     end
 
     def extra_placement_schedules
@@ -652,7 +633,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       y = alloc(@emb)
       record(0, (@emb + 63) / 64, 10, residual, weighted, y, inv, @emb)
       first, branch_x, branch_weight = @branch_ops[weighted]
-      if first && @dispatches[-3].equal?(first) && @emb <= NORM_UNIT_WIDTH && ENV["CITRI_NORM_ADD"] != "0"
+      if first && @dispatches[-3].equal?(first) && @emb <= NORM_UNIT_WIDTH
         @norm_units << [first, @dispatches.last, 3, [branch_x, branch_weight, residual, y, 0, 0, bits(POST_NORM_EPS), 0, @emb]]
       end
       y

@@ -329,11 +329,8 @@ void attention_long() {
 // memory (every lane used to recompute exp() for each of its channels).
 // Arguments as op 13.
 shared float merge_factors[64];
-#ifndef MERGE_HEADS
-#define MERGE_HEADS 1
-#endif
-void merge_head_body(uint head) {
-    uint dim=p.d, pos=w[p.e];
+void merge_head() {
+    uint dim=p.d, head=row, pos=w[p.e];
     if(pos<p.h) return;
     uint size=p.g==0 ? 16 : p.g;
     if(p.k!=0) {
@@ -365,9 +362,6 @@ void merge_head_body(uint head) {
         for(uint i=0;i<count;i++) acc+=merge_factors[i]*readf(base+i*stride+channel);
         put(p.c+head*dim+channel,acc/denom*(p.b==0 ? 1.0 : sigmoid(readf(p.b+GATE_AT(head,dim)+channel))));
     }
-}
-void merge_head() {
-    for(uint hh=0;hh<MERGE_HEADS;hh++) merge_head_body(row*MERGE_HEADS+hh);
 }
 // One token, 256 router logits and eight selected experts. Break ties by
 // ascending expert ID. Normalizing the selected logits cancels the full
@@ -492,10 +486,9 @@ float quantized_value(uint i) {
     return v;
 }
 // Ops 26 and 27 cover 256 values per workgroup.
-uint quant_row;
 void quant_stats() {
     for(uint k=0;k<4;k++) {
-        uint i=quant_row*256+k*64+lane;
+        uint i=row*256+k*64+lane;
         float v=quantized_value(i);
         if(p.d!=0) put(p.d+i,v);
         float y=p.e!=0 ? v*readf(p.e+i) : v;
@@ -524,7 +517,7 @@ void quant_scale() {
 // Q8 blocks of the token's values from its RMS factor and scale.
 void quantize_values(float inverse,float scale) {
     for(uint k=0;k<4;k++) {
-        uint i=quant_row*256+k*64+lane;
+        uint i=row*256+k*64+lane;
         float y=quantized_value(i)*(p.d!=0 ? readf(p.d+i) : 1.0)*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int sum=subgroupClusteredAdd(code,32);
@@ -550,13 +543,6 @@ void quantize_token_reduced() {
 }
 void quantize_token() {
     quantize_values(readf(p.e),readf(p.e+1));
-}
-// Prompt-wide variants: one workgroup covers four 256-value rows.
-void quant_stats_wide() {
-    for(uint r=0;r<4;r++) { quant_row=row*4+r; quant_stats(); }
-}
-void quantize_wide() {
-    for(uint r=0;r<4;r++) { quant_row=row*4+r; quantize_values(readf(p.e),readf(p.e+1)); }
 }
 // 34 (prompt rows): op 30 and op 27 without a norm, from the token's
 // absolute maximum, the largest of the 64 at e (a fused SwiGLU's): the same
@@ -617,7 +603,6 @@ void penalize() {
     }
 }
 void execute_token() {
-    quant_row=row;
     switch(OPCODE) {
     case 0: norm(); break;
     case 1: convolution(); break;
@@ -649,8 +634,6 @@ void execute_token() {
     case 23: softcap(); break;
     case 24: block_convolution(); break;
     case 26: quant_stats(); break;
-    case 35: quant_stats_wide(); break;
-    case 36: quantize_wide(); break;
     case 27: quantize_token(); break;
     case 30: quant_scale(); break;
     case 31: merge_head(); break;

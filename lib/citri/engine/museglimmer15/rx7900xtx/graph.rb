@@ -51,9 +51,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @output = output_projection(head_input(@output))
         select_output(greedy)
       end
-      @resident_words = @words
       build_prompt_schedule if @batch > 1
-      warn format('tail resident=%.3fGiB tail=%.3fGiB batch=%d', @resident_words*4/1073741824.0, (@words-@resident_words)*4/1073741824.0, @batch) if ENV['CITRI_ARENA_LOG']
       place_temporaries unless @temporary.empty?
     end
 
@@ -117,9 +115,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [],
             region: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      ENV['CITRI_RESIDENT_BYTES'] = @batch >= 64 && @resident_words ? (@resident_words * 4).to_s : '0'
-      ENV['CITRI_SCRATCH_OFFSET'] = @batch >= 64 && @scratch_base ? (@scratch_base * 4).to_s : '0'
-      warn format('arena %s layers=%s capacity=%d batch=%d bytes=%.3fGiB workspace=%s', self.class.name.split('::').last, @layers.inspect, @capacity, @batch, arena_bytes/1073741824.0, workspace_bytes.inspect) if ENV['CITRI_ARENA_LOG']
       Compute.open(arena_bytes, paths.shift, parent: previous&.first || shared.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0,
                    shared_buffers: shared.size, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
