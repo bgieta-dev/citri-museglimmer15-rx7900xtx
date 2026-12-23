@@ -14,6 +14,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   class MusePromptCache < Citri::PromptCache
     WIDTH = 8
     CONFIDENCE = 0.35
+    # A checkpoint before the last message costs a state copy and a padded
+    # batch, more than re-prefilling fewer tokens than this.
+    MIN_BRANCH = 512
 
     # The graphs of a capacity, but for the output head (which depends on
     # the sampling settings): the verifier's layer groups and the drafter,
@@ -104,14 +107,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       low
     end
 
+    # message_start: the <|start|> token, to checkpoint before the last message.
     # share_drafter: the drafter's arena and the target's prefill workspaces
     # share device memory (SharedRegion); the drafter's features then wait
     # in a ring until decoding. build: graphs (from build) for the first
     # bind, if its capacity and sharing match.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
-                   build: nil, **options)
+                   build: nil, message_start: nil, **options)
       super(capacity, **options)
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
+      @message_start, @pinned = message_start, []
       @draft_model = GGUF.new(draft) if draft
       @share_drafter = share_drafter && !!draft
       @build = build
@@ -145,6 +150,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
 
     def generate(ids, limit, **options, &emit)
+      # A prompt ends with the reply's <|start|>; the one before it opens the
+      # last message.
+      starts = 0
+      @last_message = ids.rindex { |id| id == @message_start && (starts += 1) == 2 } if @message_start
       super
     ensure
       @previous_boundary = ids.size-1 if @checkpoints.key?(ids.size-1)
@@ -153,22 +162,29 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     # Besides the core's checkpoints, keep the one at the end of the previous
-    # prompt: a client that drops or rewrites the last reply diverges right
-    # after it, and would otherwise fall back up to SPACING tokens.
+    # prompt (a client that drops or rewrites the last reply diverges right
+    # after it) and the one before the last message (a retried or edited
+    # message diverges inside it). Either would otherwise fall back up to
+    # SPACING tokens.
     def checkpoint(position)
-      @pinned = @previous_boundary if @previous_boundary&.<(position) && @checkpoints.key?(@previous_boundary)
+      @pinned = [@previous_boundary, @last_message].select { |n| n && n < position && @checkpoints.key?(n) }
       super
     ensure
-      @pinned = nil
+      @pinned = []
     end
 
     def checkpoints=(table)
-      table = table.merge(@pinned => @checkpoints.fetch(@pinned)).sort.to_h if @pinned && !table.key?(@pinned)
+      lost = @pinned.reject { |n| table.key?(n) }
+      table = table.merge(@checkpoints.slice(*lost)).sort.to_h unless lost.empty?
       super(table)
     end
 
+    def next_stop(pos) = @last_message&.>(pos) ? [super, @last_message].min : super
+    def checkpoint_plan = @last_message ? super.merge!(@last_message => true) : super
+
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
     def begin_prompt
+      @last_message = nil unless @last_message&.>=([@target.position, MIN_BRANCH].max)
       @drafter&.flush_injection
       @encode_images = !!@images
     end
@@ -296,6 +312,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         excluded(timings) { @images.encode(ids, pos) }
       end
       restore_text(timings)
+      # The reply before the last message can end exactly where it starts.
+      checkpoint(pos) if pos == @last_message && !@checkpoints.key?(pos)
       return prefill_shared(ids, pos, stop, timings) if @share_drafter
       window = self.window
       # Everything before this suffix falls out of the drafter's sliding window.
@@ -305,7 +323,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       tail = (state_bytes > @budget ? ids.size-1 : stop)-(window || 0)
       # A client abort raises from advance_prompt, after the run's rows are
       # injected: the session stays usable at the position reached.
-      @target.prefill(ids.slice(pos, stop-pos), tails: true) do |first, n|
+      @target.prefill(ids.slice(pos, stop-pos)) do |first, n|
         from = [tail, first].max
         @drafter&.inject(from, from-first, first+n-from) if first+n > from
         timings&.advance_prompt(n)
@@ -326,7 +344,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @drafter.deferred = [pos, pos]
       end
       tail = stop-window
-      @target.prefill(ids.slice(pos, stop-pos), tails: true) do |first, n|
+      @target.prefill(ids.slice(pos, stop-pos)) do |first, n|
         begin
           timings&.advance_prompt(n)
         rescue Cancelled

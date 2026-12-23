@@ -18,7 +18,7 @@ class MusePromptCacheTest < Minitest::Test
     def rewind(n, _saved) = @tokens.slice!(n..)
     def replace_head(_graph, candidates, _sampling, **) = @heads << candidates
 
-    def prefill(ids, tails:)
+    def prefill(ids)
       ids.each_slice(512) do |batch|
         @tokens.concat(batch)
         yield position-batch.size, batch.size
@@ -38,7 +38,7 @@ class MusePromptCacheTest < Minitest::Test
 
   class Engine < Cache
     def initialize(target, drafter)
-      super(nil, nil, 1 << 20)
+      super(nil, nil, 1 << 20, message_start: -1)
       @fake, @fake_drafter = target, drafter
     end
 
@@ -86,6 +86,20 @@ class MusePromptCacheTest < Minitest::Test
     run.(ids.first(9000))
     run.(ids)
     assert_equal 8999, run.(ids.first(9100) + (20_000...20_500).to_a)
+  ensure
+    cache&.close
+  end
+
+  def test_an_edited_last_message_restores_the_checkpoint_before_it
+    cache = Engine.new(Target.new, Drafter.new)
+    history = (0...9000).to_a
+    prompt = ->(message) { history + [-1] + message + [-1, 7] }
+    run = lambda do |ids|
+      cache.generate(ids, 0, sampling: nil, seed: 1, reuse: true, key: 'a')
+      cache.cached_tokens
+    end
+    run.(prompt.((20_000...21_000).to_a))
+    assert_equal 9000, run.(prompt.((50_000...50_100).to_a))
   ensure
     cache&.close
   end

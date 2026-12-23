@@ -90,6 +90,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
+                                 message_start: @message_start,
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
                                  share_drafter: build.share, build: build)
     @cache.allocate(@defaults)

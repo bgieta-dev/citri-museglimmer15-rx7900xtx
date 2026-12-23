@@ -254,9 +254,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The width of the prompt batch for rest remaining tokens: the narrowest
     # of the tail widths (ascending) that holds them, else the full batch.
-    # A rest over the widest tail runs that tail first only if what follows
-    # is still a padded batch: verification rows round logits differently,
-    # and only remainders below TAIL_BATCH use them.
+    # A rest over the widest tail runs that tail first only if at least
+    # TAIL_BATCH tokens follow it.
     def self.prompt_width(rest, widths, batch)
       width = widths.find { |w| rest <= w }
       return width if width
@@ -265,25 +264,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Prompt batches (prompt_width), the last one padded by repeating its
-    # last position, which writes no K/V. With tails: true, a remainder
-    # shorter than TAIL_BATCH runs as verification-width rows (8 at a time,
-    # then the rest) instead. Yields each run's position and token count
-    # before the next run replaces its features.
+    # last position, which writes no K/V. Every token takes the prompt path,
+    # however short the remainder: verification rows round differently, and
+    # a prompt split at a checkpoint must give the bytes of an unsplit one.
+    # Yields each run's position and token count before the next run
+    # replaces its features.
     TAIL_BATCH = 64
-    def prefill(ids, tails: false)
+    def prefill(ids)
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
       while offset < ids.size
         rest = ids.size-offset
-        batched = !tails || rest >= TAIL_BATCH
-        width = batched ? self.class.prompt_width(rest, @tail_widths, @batch) : 8
+        width = self.class.prompt_width(rest, @tail_widths, @batch)
         n = [rest, width].min
         slice = ids.slice(offset, n)
-        if batched
-          forward(slice, width == @batch ? 1 : MuseVerifierGraph::TAIL_MODES.fetch(width), false, pad: width)
-        else
-          forward(slice, n == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(n), false)
-        end
+        forward(slice, width == @batch ? 1 : MuseVerifierGraph::TAIL_MODES.fetch(width), false, pad: width)
         @tokens&.concat(slice)
         @history = (@history + plain(slice)).last(Sampling::HISTORY) if @history
         yield @position-n, n if block_given?
