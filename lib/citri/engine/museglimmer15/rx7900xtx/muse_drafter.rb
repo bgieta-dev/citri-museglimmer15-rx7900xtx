@@ -79,7 +79,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ops.first(last+1)
     end
 
-    def relocate_extra_schedules(resolve)
+    def relocate_extra_schedules(resolve, prefill)
       super
       @inject_schedule[1] = @inject_schedule[1].unpack('L*').map(&resolve).pack('L*')
       @inject_schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }

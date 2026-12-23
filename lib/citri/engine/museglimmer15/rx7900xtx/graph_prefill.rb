@@ -335,7 +335,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @dispatches.each { |_,_,args| args.map!(&decode) }
       @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       @prompt_params = @prompt_params.unpack('L*').map(&resolve).pack('L*')
-      relocate_extra_schedules(decode)
+      relocate_extra_schedules(decode, resolve)
     end
 
     SPLIT_ROWS = 8

@@ -1,4 +1,26 @@
 require 'minitest/autorun'
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier'
+
+class MusePromptWidthTest < Minitest::Test
+  def runs(tokens, widths)
+    out = []
+    while tokens.positive?
+      width = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseVerifier.prompt_width(tokens, widths, 512)
+      out << width
+      tokens -= [tokens, width].min
+    end
+    out
+  end
+
+  def test_remainders_take_the_narrowest_width_that_holds_them
+    assert_equal [512, 128], runs(612, [128, 256])
+    assert_equal [256], runs(200, [128, 256])
+    assert_equal [512], runs(300, [128, 256])
+    assert_equal [256, 128], runs(350, [128, 256])
+    assert_equal [512], runs(400, [128, 256])
+    assert_equal [512, 512], runs(600, [])
+  end
+end
 require 'minitest/mock'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/native'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_sampling'

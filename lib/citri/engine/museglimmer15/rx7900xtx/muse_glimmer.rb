@@ -441,9 +441,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if (@batch % 128).zero? && @weights.each_value.any? { |o, t, _| t.dims.size == 2 && BACKBONE_FORMATS.include?(TILES[t.type]&.first) && !shared_scales?(o) }
         @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
       end
-      @gate_up_rows = {}
-      @swiglu_stats = {}
-      @verify_peaks = {}
+      # A tail schedule (a narrower prompt batch) runs in the full prompt's
+      # buffers, which hold more rows than it needs.
+      unless @tail_schedule
+        @gate_up_rows = {}
+        @swiglu_stats = {}
+        @verify_peaks = {}
+      end
       # Attention partials outlive this schedule's preparation: schedules
       # with the same stride and slot count (the verification widths, all
       # at sixteen slots) share them, as only one runs at a time. A buffer
@@ -454,7 +458,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         if kernel == 1
           stride = prompt_partial_stride(args)
           slots = prompt_partial_slots(stride)
-          @prompt_partials[[stride, slots]] ||= begin
+          wider = @prompt_partials.find { |(s, n), _| s == stride && n >= slots } if @tail_schedule
+          @prompt_partials[[stride, slots]] ||= wider&.last || begin
             buffer = reserve(stride * slots)
             @strides[buffer] = stride
             @partial_slots[buffer] = slots

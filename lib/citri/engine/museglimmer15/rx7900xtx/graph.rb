@@ -280,7 +280,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def record_input_transform(ctx,width); end
     def record_aux_outputs(ctx,width); end
-    def relocate_extra_schedules(resolve); end
+    def relocate_extra_schedules(resolve, prefill); end
     def relocate_extra_inputs(resolve); end
     def prepare_prompt_workspace; end
     def pinned_temporaries = [@position,@input,@output,*extra_inputs.map(&:first),*@checkpoints.values]
