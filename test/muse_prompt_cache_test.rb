@@ -1,6 +1,7 @@
 require 'minitest/autorun'
 require 'minitest/mock'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_prompt_cache'
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier'
 
 class MusePromptCacheTest < Minitest::Test
   Cache = Citri::Engine::MuseGlimmer15::RX7900XTX::MusePromptCache
@@ -9,8 +10,8 @@ class MusePromptCacheTest < Minitest::Test
   end
 
   class Target
-    attr_reader :tokens, :heads
-    def initialize = (@tokens, @heads = [], [])
+    attr_reader :tokens, :heads, :runs
+    def initialize = (@tokens, @heads, @runs = [], [], [])
     def position = @tokens.size
     def state_bytes = 16
     def kv_bytes(n) = n*8
@@ -20,6 +21,7 @@ class MusePromptCacheTest < Minitest::Test
 
     def prefill(ids)
       ids.each_slice(512) do |batch|
+        @runs << batch.size
         @tokens.concat(batch)
         yield position-batch.size, batch.size
       end
@@ -100,6 +102,25 @@ class MusePromptCacheTest < Minitest::Test
     end
     run.(prompt.((20_000...21_000).to_a))
     assert_equal 9000, run.(prompt.((50_000...50_100).to_a))
+  ensure
+    cache&.close
+  end
+
+  def test_an_append_after_a_reply_prefills_in_one_run_and_stays_rewindable
+    target = Target.new
+    cache = Engine.new(target, Drafter.new)
+    run = lambda do |ids|
+      cache.generate(ids, 0, sampling: nil, seed: 1, reuse: true, key: 'a')
+      cache.cached_tokens
+    end
+    history = (0...9000).to_a + [-1, 1, -1, 7]
+    run.(history)
+    target.tokens.push(*(7..30))
+    reply_end = target.tokens.dup
+    target.runs.clear
+    run.(reply_end + [8, -1] + (100..150).to_a + [-1, 7])
+    assert_equal 1, target.runs.size
+    assert_equal reply_end.size, run.(reply_end + [8, -1] + (200..260).to_a + [-1, 7])
   ensure
     cache&.close
   end

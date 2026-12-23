@@ -186,7 +186,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def begin_prompt
       @last_message = nil unless @last_message&.>=([@target.position, MIN_BRANCH].max)
       @drafter&.flush_injection
+      checkpoint_here
       @encode_images = !!@images
+    end
+
+    # Stopping a few tokens short of the last message (the reply's end-of-turn
+    # token after a decode) would cost a whole padded batch: checkpoint the
+    # current position instead.
+    def checkpoint_here
+      pos = @target.position
+      return unless @last_message && (1...MuseVerifier::TAIL_BATCH).cover?(@last_message - pos)
+      @last_message = pos
+      return if @checkpoints.key?(pos)
+      @checkpoint_boundary = nil
+      checkpoint(pos)
     end
 
     def release_device
